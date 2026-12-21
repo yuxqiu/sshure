@@ -1,0 +1,115 @@
+name: Release
+
+# Publishing a GitHub release (tag `vX.Y.Z`) builds Linux binaries of sshure
+# and attaches them, with checksums, to that release.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to (re)build, e.g. v0.1.0
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  verify:
+    name: Tag matches the package version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - name: Compare
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "${TAG#v}" != "$version" ]; then
+            echo "::error::release tag $TAG does not match the package version $version in Cargo.toml"
+            exit 1
+          fi
+
+  build:
+    name: Build (${{ matrix.arch }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest runner image, so the binary needs only glibc 2.35 and
+          # runs on as many distributions as possible. The Nix package
+          # cannot serve here: it links the glibc of its Nix store.
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    # Read-only, and no token left in the git config (checkout's
+    # `persist-credentials` is true by default, v7.0.1 `action.yml`): the
+    # build runs every dependency's build script. The `publish` job, which
+    # runs none, uploads to the release.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      # libghostty-vt-sys's `vendored` build script builds libghostty-vt with
+      # Zig; libghostty-vt 1.1.0 requires Zig 0.17 (its build.zig.zon
+      # minimum_zig_version and src/build/zig.zig requireZig). The version
+      # is the flake's Zig, which `nix flake check` checks (zig-version,
+      # nix/checks.nix). The action's Zig cache is off: its key would need
+      # the architecture added, for a build that runs once per release.
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: false
+      - name: Install the Rust in rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Build
+        run: cargo build --release --locked
+      # The tests run in CI (`nix flake check`), with the OpenSSH they need:
+      # their ssh-keygen must make ML-DSA keys, which the OpenSSH 8.9 in
+      # Ubuntu 22.04 cannot ([unverified] for the exact release that added
+      # them; the flake's OpenSSH 10.6p2 makes them).
+      - name: Smoke test
+        run: target/release/sshure --help
+      - name: Package
+        id: package
+        run: |
+          name="sshure-${TAG}-${{ matrix.arch }}-linux"
+          mkdir "$name"
+          cp target/release/sshure README.md LICENSE "$name/"
+          tar --create --gzip --file "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: |
+            ${{ steps.package.outputs.name }}.tar.gz
+            ${{ steps.package.outputs.name }}.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Attach to the release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # upload release assets
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: sshure-*
+          merge-multiple: true
+          path: dist
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"

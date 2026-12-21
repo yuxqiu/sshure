@@ -1,0 +1,62 @@
+name: CI
+
+# `nix flake check` is the single source of truth: the package build with
+# every test (unit tests, and integration tests that drive `sshure wrap`
+# under a pty and `sshure agent` in front of a real ssh-agent), Clippy with
+# warnings denied, rustfmt, the check that the libghostty-vt release
+# nix/package.nix fetches is the one the locked bindings name, the check
+# that release.yml builds with the flake's Zig, the Home Manager module,
+# and its startup code in bash, fish and nushell (session-socket;
+# nix/checks.nix).
+
+on:
+  # One list for both, as a YAML anchor (supported by GitHub Actions since
+  # 2025-09-18, GitHub changelog "Actions: YAML anchors and non-public
+  # workflow templates").
+  push:
+    paths: &paths
+      - "src/**"
+      - "tests/**"
+      - "shell/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "flake.nix"
+      - "flake.lock"
+      - "nix/**"
+      - ".github/workflows/ci.yml"
+      - ".github/workflows/release.yml"
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: nix flake check (${{ matrix.system }})
+    # A pull request from a branch of this repository is already checked by its push.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            runner: ubuntu-24.04
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }} # avoid API rate limits fetching flake inputs
+      - run: nix flake check --print-build-logs

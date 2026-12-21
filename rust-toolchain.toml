@@ -1,0 +1,6 @@
+# libghostty-vt's bindings (git, see Cargo.toml) build with Rust 1.100.0,
+# the version their own flake pins; 1.99.1 does not compile them.
+[toolchain]
+channel = "1.100.0"
+components = ["clippy", "rustfmt", "rust-analyzer", "rust-src"]
+profile = "minimal"

@@ -1,0 +1,102 @@
+{
+  description = "sshure: an SSH agent proxy that asks before every use of a key";
+
+  inputs = {
+    nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
+    # The Rust in rust-toolchain.toml, for the package build: nixpkgs has an
+    # older one (docs/DECISIONS.md, "Dev shell with rustup and a pinned
+    # toolchain").
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    # Only for checking the Home Manager module (nix/checks.nix).
+    home-manager = {
+      url = "github:nix-community/home-manager";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+
+  outputs =
+    {
+      self,
+      nixpkgs,
+      rust-overlay,
+      home-manager,
+    }:
+    let
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
+      forEachSystem =
+        f:
+        nixpkgs.lib.genAttrs systems (
+          system:
+          f (
+            import nixpkgs {
+              inherit system;
+              overlays = [ rust-overlay.overlays.default ];
+            }
+          )
+        );
+
+      # The Rust in rust-toolchain.toml, with Clippy and rustfmt.
+      toolchain = pkgs: pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+
+      sshure = pkgs: pkgs.callPackage ./nix/package.nix { toolchain = toolchain pkgs; };
+
+      # What the Home Manager module installs unless told otherwise.
+      defaultPackage = pkgs: self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+    in
+    {
+      packages = forEachSystem (pkgs: {
+        default = sshure pkgs;
+      });
+
+      homeManagerModules.default = import ./nix/modules/home-manager.nix { inherit defaultPackage; };
+
+      # `nix flake check` runs every check CI runs (nix/checks.nix).
+      checks = forEachSystem (
+        pkgs:
+        import ./nix/checks.nix {
+          inherit pkgs;
+          sshure = sshure pkgs;
+          toolchain = toolchain pkgs;
+          # A Home Manager home with sshure on, and `extra` added.
+          homeWith =
+            extra:
+            (home-manager.lib.homeManagerConfiguration {
+              inherit pkgs;
+              modules = [
+                self.homeManagerModules.default
+                {
+                  home.username = "demo";
+                  home.homeDirectory = "/home/demo";
+                  home.stateVersion = nixpkgs.lib.trivial.release;
+                  services.sshure.enable = true;
+                }
+                extra
+              ];
+            }).config;
+        }
+      );
+
+      devShells = forEachSystem (pkgs: {
+        default = pkgs.mkShell {
+          packages = [
+            # Installs the toolchain pinned in rust-toolchain.toml.
+            pkgs.rustup
+            # Builds libghostty-vt from its release tarball (libghostty-vt-sys,
+            # `vendored` feature, needs Zig 0.17).
+            pkgs.zig
+            # The `cc` linker that build scripts need.
+            pkgs.gcc
+            pkgs.pkg-config
+          ]
+          # What the tests run, as the package's own check does.
+          ++ (sshure pkgs).testTools;
+        };
+      });
+    };
+}

@@ -1,0 +1,969 @@
+//! The confirmation prompt: what it says, how it is laid out for a screen
+//! size, and how it is drawn. No I/O here.
+
+use super::keys::{ALLOW_KEY, PROMPT_DRAWN_QUERY, PROMPT_INPUT, REFUSE_KEY};
+use super::screen::DRAWING_STATE;
+use crate::terminal_protocol::{
+    Action, CHAIN_LABEL, KEY_LABEL, KeyIdentity, READER_LABEL, ShownCaller, ShownRequest, Subject,
+};
+
+mod text;
+use text::{both_ends, columns, ending, fit, wrap};
+
+/// How a piece of the prompt looks. Every piece is drawn in 24-bit colours
+/// (SGR 38;2 and 48;2, xterm "Control Sequences"), text and background, so
+/// a program that changes the terminal's palette or default colours (OSC
+/// 4, 10, 11) cannot draw the prompt in the colour behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Style {
+    Plain,
+    Border,
+    Title,
+    Question,
+    Label,
+    Emphasis,
+    Muted,
+    AllowKey,
+    RefuseKey,
+}
+
+/// A colour as red, green and blue, 0 to 255 each.
+type Rgb = [u8; 3];
+
+/// Behind every cell of the prompt: a dark grey that each text colour
+/// stands out from by at least the WCAG 2.2 contrast ratio for normal text
+/// (4.5:1; the tests check it).
+const BACKGROUND: Rgb = [0x1e, 0x1e, 0x24];
+const TEXT: Rgb = [0xe8, 0xe8, 0xe8];
+const MUTED: Rgb = [0xa8, 0xa8, 0xb4];
+const CYAN: Rgb = [0x5f, 0xd7, 0xff];
+const GREEN: Rgb = [0x5f, 0xd7, 0x5f];
+const RED: Rgb = [0xff, 0x6b, 0x6b];
+
+impl Style {
+    /// The text colour, and whether the text is bold.
+    fn pen(self) -> (Rgb, bool) {
+        match self {
+            Style::Plain => (TEXT, false),
+            Style::Border => (CYAN, false),
+            Style::Title => (CYAN, true),
+            Style::Question | Style::Emphasis => (TEXT, true),
+            Style::Label | Style::Muted => (MUTED, false),
+            Style::AllowKey => (GREEN, true),
+            Style::RefuseKey => (RED, true),
+        }
+    }
+
+    /// SGR parameters; each starts from a reset so no style leaks into the
+    /// next.
+    fn sgr(self) -> String {
+        let ([r, g, b], bold) = self.pen();
+        let [br, bg, bb] = BACKGROUND;
+        let bold = if bold { ";1" } else { "" };
+        format!("0{bold};38;2;{r};{g};{b};48;2;{br};{bg};{bb}")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Span {
+    pub style: Style,
+    pub text: String,
+}
+
+fn span(style: Style, text: impl Into<String>) -> Span {
+    Span {
+        style,
+        text: text.into(),
+    }
+}
+
+/// One row of the prompt, at a 0-based screen position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptLine {
+    pub row: u16,
+    pub col: u16,
+    pub spans: Vec<Span>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A screen too small for a prompt, by the width its notice is cut to.
+pub struct ScreenTooSmall {
+    pub cols: u16,
+}
+
+/// What a screen too small for a request's prompt shows in its place: one
+/// row at the top, cut to leave the screen's last column free, as the box
+/// does (`FRAME_COLS`). It names nothing of the request, so it cannot be
+/// allowed, only refused.
+pub fn notice(screen: ScreenTooSmall) -> Vec<PromptLine> {
+    let notice = format!(
+        "sshure: a request is waiting; enlarge the window to see it, or press {REFUSE_KEY} to refuse"
+    );
+    vec![PromptLine {
+        row: 0,
+        col: 0,
+        spans: vec![span(
+            Style::Question,
+            fit(&notice, usize::from(screen.cols).saturating_sub(1)),
+        )],
+    }]
+}
+
+const TITLE: &str = "sshure";
+/// The label column: the longer label and two spaces. The labels are
+/// ASCII, so their length in bytes is their width.
+const LABEL_WIDTH: usize = if KEY_LABEL.len() > CHAIN_LABEL.len() {
+    KEY_LABEL.len()
+} else {
+    CHAIN_LABEL.len()
+} + 2;
+const _: () = assert!(
+    KEY_LABEL.is_ascii()
+        && READER_LABEL.is_ascii()
+        && READER_LABEL.len() <= LABEL_WIDTH - 2
+        && CHAIN_LABEL.is_ascii()
+);
+
+/// The labelled rows that say what `action` is about: the key (comment,
+/// algorithm and fingerprint) or the smartcard reader; none for removing
+/// every key or locking the agent. The fingerprint and the reader wrap
+/// rather than being cut: they tell apart keys with the same comment.
+fn subject_rows(action: &Action, value_width: usize) -> Vec<Vec<Span>> {
+    let Some(subject) = action.subject() else {
+        return Vec::new();
+    };
+    let (first, rest) = match subject {
+        Subject::Key(key) => (
+            key_row(key, value_width),
+            drawn_rows(&key.name.fingerprint, value_width),
+        ),
+        Subject::Reader(provider) => {
+            let mut rows = drawn_rows(provider, value_width).into_iter();
+            let first = rows.next().expect("wrap gives a row");
+            (vec![span(Style::Plain, first)], rows.collect())
+        }
+    };
+    std::iter::once(labelled(subject.label(), first))
+        .chain(
+            rest.into_iter()
+                .map(|row| labelled("", vec![span(Style::Plain, row)])),
+        )
+        .collect()
+}
+
+/// `text` wrapped to `width` columns (`wrap`), without the spaces at each
+/// break, which may run past the width.
+fn drawn_rows(text: &str, width: usize) -> Vec<String> {
+    wrap(text, width)
+        .into_iter()
+        .map(|row| row.trim_end().to_owned())
+        .collect()
+}
+
+/// The columns beside the label column, in a text column `text_width` wide.
+fn value_width(text_width: usize) -> usize {
+    text_width - LABEL_WIDTH
+}
+
+/// Between the key's comment and its algorithm.
+const KEY_GAP: &str = "  ";
+/// Drawn before each process after the first, under its parent.
+const BRANCH: &str = "└─ ";
+/// Blank cells around the box, so it stands apart from the screen behind.
+const MARGIN: usize = 1;
+/// Blank cells between the border and the text, left and right.
+const PADDING: usize = 2;
+/// Columns the box adds around its text: margin, border and padding on
+/// both sides, plus the screen's last column, which the box never uses (so
+/// drawing it never makes the terminal wrap or scroll).
+const FRAME_COLS: usize = 2 * (MARGIN + 1 + PADDING) + 1;
+
+fn answer_keys() -> Vec<Span> {
+    vec![
+        span(Style::AllowKey, format!("[{ALLOW_KEY}]")),
+        span(Style::Plain, " Allow      "),
+        span(Style::RefuseKey, format!("[{REFUSE_KEY}]")),
+        span(Style::Plain, " Refuse"),
+    ]
+}
+
+/// One line of "Asked by" (a process, or a host a forwarded agent carried
+/// the request through), ready to be laid out at a width.
+struct ChainEntry {
+    /// Columns before the text: indentation and the branch.
+    prefix: String,
+    text: String,
+    style: Style,
+}
+
+impl ChainEntry {
+    fn width(&self, value_width: usize) -> usize {
+        value_width - columns(&self.prefix)
+    }
+
+    /// Its text wrapped to the width it gets, unshortened.
+    fn text_rows(&self, value_width: usize) -> Vec<String> {
+        wrap(&self.text, self.width(value_width))
+    }
+
+    /// Its rows, at most `max_rows` of them. When cut, the last row shows the
+    /// text's end after "…" (or its start and end, if it is the only row), so a
+    /// padded argument cannot push the host out of view.
+    fn rows(&self, value_width: usize, max_rows: usize) -> Vec<Vec<Span>> {
+        let width = self.width(value_width);
+        let mut text_rows = self.text_rows(value_width);
+        if text_rows.len() > max_rows {
+            let rest = text_rows.split_off(max_rows - 1).concat();
+            let rest = rest.trim_end();
+            // The rows above show the start; with none, the row shows both.
+            text_rows.push(if text_rows.is_empty() {
+                both_ends(rest, width)
+            } else {
+                ending(rest, width)
+            });
+        }
+        let continuation = " ".repeat(columns(&self.prefix));
+        text_rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let prefix = if i == 0 { &self.prefix } else { &continuation };
+                vec![
+                    span(Style::Muted, prefix.clone()),
+                    span(self.style, text.trim_end()),
+                ]
+            })
+            .collect()
+    }
+}
+
+fn chain_entries(request: &ShownRequest, value_width: usize) -> Vec<ChainEntry> {
+    request
+        .callers()
+        .into_iter()
+        .enumerate()
+        .map(|(depth, caller)| {
+            // Each level indents one branch further, but indentation never
+            // takes more than a third of the width.
+            let indent = columns(BRANCH)
+                .saturating_mul(depth.saturating_sub(1))
+                .min(value_width / 3);
+            let prefix = if depth == 0 {
+                String::new()
+            } else {
+                format!("{}{BRANCH}", " ".repeat(indent))
+            };
+            let (text, style) = match caller {
+                ShownCaller::CommandLine(text) => (text, Style::Plain),
+                ShownCaller::Missing(text) => (text.to_owned(), Style::Muted),
+                ShownCaller::Forwarded(text) => (text, Style::Emphasis),
+            };
+            ChainEntry {
+                prefix,
+                text,
+                style,
+            }
+        })
+        .collect()
+}
+
+/// The chain's rows within `budget` rows, or `None` if it cannot fit.
+/// Every entry shown gets one row; spare rows go to wrapping, from the last
+/// entry back: the process that asked (for a forwarded request, the host it
+/// came from), then the entries before it. If not every entry gets a row,
+/// the first and as many of the last as fit are shown, with "⋯ N more"
+/// between.
+fn chain_rows(entries: &[ChainEntry], value_width: usize, budget: usize) -> Option<Vec<Vec<Span>>> {
+    /// One entry of the chain as shown.
+    enum Shown<'a> {
+        Entry(&'a ChainEntry),
+        /// The row standing for the processes left out.
+        Folded,
+    }
+    let shown: Vec<Shown> = if entries.len() <= budget {
+        entries.iter().map(Shown::Entry).collect()
+    } else if budget >= 3 {
+        let last = &entries[entries.len() - (budget - 2)..];
+        [Shown::Entry(&entries[0]), Shown::Folded]
+            .into_iter()
+            .chain(last.iter().map(Shown::Entry))
+            .collect()
+    } else {
+        return None;
+    };
+    let hidden = entries.len() + 1 - shown.len();
+
+    let mut allotted: Vec<usize> = vec![1; shown.len()];
+    let mut spare = budget - shown.len();
+    for (i, entry) in shown.iter().enumerate().rev() {
+        let Shown::Entry(entry) = entry else {
+            continue;
+        };
+        let needed = entry.text_rows(value_width).len();
+        let extra = (needed - 1).min(spare);
+        allotted[i] += extra;
+        spare -= extra;
+    }
+
+    let mut rows = Vec::new();
+    for (entry, max_rows) in shown.iter().zip(allotted) {
+        match entry {
+            Shown::Entry(entry) => rows.extend(entry.rows(value_width, max_rows)),
+            Shown::Folded => rows.push(vec![
+                span(Style::Muted, BRANCH),
+                span(Style::Muted, format!("⋯ {hidden} more")),
+            ]),
+        }
+    }
+    Some(rows)
+}
+
+/// The fewest columns of the comment worth showing beside the algorithm, a
+/// design choice: fewer show too little of the comment to recognise it.
+/// With less room the row shows the comment alone, since it says more than
+/// the algorithm.
+const KEY_ROW_MIN_COMMENT: usize = 8;
+
+/// The key's comment and algorithm on one row, the comment cut first.
+fn key_row(key: &KeyIdentity, value_width: usize) -> Vec<Span> {
+    let algorithm = key.name.algorithm.clone();
+    let (comment, style) = if key.comment.is_empty() {
+        ("(no comment)".to_owned(), Style::Muted)
+    } else {
+        (key.comment.clone(), Style::Emphasis)
+    };
+    // Both fit when the algorithm, a gap and at least
+    // `KEY_ROW_MIN_COMMENT` columns of the comment (or all of a shorter one)
+    // do.
+    let comment_shown = columns(&comment).min(KEY_ROW_MIN_COMMENT);
+    if value_width < columns(&algorithm) + columns(KEY_GAP) + comment_shown {
+        // Too narrow for both: the comment says more than the algorithm.
+        return vec![span(style, fit(&comment, value_width))];
+    }
+    let comment_width = value_width - columns(&algorithm) - columns(KEY_GAP);
+    vec![
+        span(style, fit(&comment, comment_width)),
+        span(Style::Plain, KEY_GAP),
+        span(Style::Muted, algorithm),
+    ]
+}
+
+fn labelled(label: &str, mut value: Vec<Span>) -> Vec<Span> {
+    let mut row = vec![span(Style::Label, format!("{label:LABEL_WIDTH$}"))];
+    row.append(&mut value);
+    row
+}
+
+fn spans_width(spans: &[Span]) -> usize {
+    spans.iter().map(|s| columns(&s.text)).sum()
+}
+
+/// Lays out the prompt for `request`, centred on a screen of `rows` x
+/// `cols`. Long command lines wrap. When the screen is short, the blank
+/// rows go first, then the chain is shortened (see [`chain_rows`]).
+pub fn layout(
+    request: &ShownRequest,
+    rows: u16,
+    cols: u16,
+) -> Result<Vec<PromptLine>, ScreenTooSmall> {
+    let too_small = ScreenTooSmall { cols };
+    let (screen_rows, screen_cols) = (usize::from(rows), usize::from(cols));
+
+    // Everything is laid out in the widest text column the screen allows;
+    // the box is then framed as wide as its widest row (`Content::framed`).
+    let text_width = screen_cols.saturating_sub(FRAME_COLS);
+    // The answer keys are the one row every prompt has, so no narrower
+    // text column can hold one. Being wider than the label column, the
+    // minimum also keeps `value_width` (and the widths taken from it) from
+    // going below zero (`the_narrowest_text_column_holds_the_labels`).
+    if text_width < spans_width(&answer_keys()) {
+        return Err(too_small);
+    }
+    let value_width = value_width(text_width);
+    let entries = chain_entries(request, value_width);
+
+    let subject = subject_rows(&request.action, value_width);
+    let content = |chain: Vec<Vec<Span>>, roomy: bool| Content {
+        question: request.action.question(),
+        text_width,
+        subject: &subject,
+        chain,
+        roomy,
+    };
+    // The rows everything but the chain takes, as drawn.
+    let rows_around_chain =
+        |roomy: bool| content(Vec::new(), roomy).framed().map(|lines| lines.len());
+    let full_chain: usize = entries.iter().map(|c| c.text_rows(value_width).len()).sum();
+    let roomy = screen_rows >= rows_around_chain(true).ok_or(too_small)? + full_chain;
+    let budget = if roomy {
+        full_chain
+    } else {
+        full_chain.min(screen_rows.saturating_sub(rows_around_chain(false).ok_or(too_small)?))
+    };
+    let chain = chain_rows(&entries, value_width, budget).ok_or(too_small)?;
+
+    let lines = content(chain, roomy).framed().ok_or(too_small)?;
+    let box_width = spans_width(&lines[0]);
+
+    if lines.len() > screen_rows {
+        return Err(too_small);
+    }
+    let top_row = (screen_rows - lines.len()) / 2;
+    let left = (screen_cols - 1 - box_width) / 2;
+    Ok(lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, spans)| PromptLine {
+            row: u16::try_from(top_row + i).expect("bounded by rows"),
+            col: u16::try_from(left).expect("bounded by cols"),
+            spans,
+        })
+        .collect())
+}
+
+/// A row of the box's text column.
+enum Row {
+    /// Starts at the column's left edge.
+    Left(Vec<Span>),
+    /// Centred in the column.
+    Centred(Vec<Span>),
+}
+
+impl Row {
+    fn width(&self) -> usize {
+        match self {
+            Row::Left(spans) | Row::Centred(spans) => spans_width(spans),
+        }
+    }
+
+    /// Its spans as placed in a text column `text_width` wide.
+    fn placed(self, text_width: usize) -> Vec<Span> {
+        match self {
+            Row::Left(spans) => spans,
+            Row::Centred(spans) => {
+                let indent = (text_width - spans_width(&spans)) / 2;
+                std::iter::once(span(Style::Plain, " ".repeat(indent)))
+                    .chain(spans)
+                    .collect()
+            }
+        }
+    }
+}
+
+/// What the box holds, before it is framed.
+struct Content<'a> {
+    question: &'static str,
+    text_width: usize,
+    subject: &'a [Vec<Span>],
+    chain: Vec<Vec<Span>>,
+    /// Whether there is room for a blank row after the question, the
+    /// subject (when there is one) and the chain.
+    roomy: bool,
+}
+
+impl Content<'_> {
+    fn rows(self) -> Vec<Row> {
+        let blank = || self.roomy.then(|| Row::Left(Vec::new()));
+        let mut rows: Vec<Row> = drawn_rows(self.question, self.text_width)
+            .into_iter()
+            .map(|line| Row::Left(vec![span(Style::Question, line)]))
+            .collect();
+        rows.extend(blank());
+        if !self.subject.is_empty() {
+            rows.extend(self.subject.iter().cloned().map(Row::Left));
+            rows.extend(blank());
+        }
+        for (i, row) in self.chain.into_iter().enumerate() {
+            rows.push(Row::Left(labelled(
+                if i == 0 { CHAIN_LABEL } else { "" },
+                row,
+            )));
+        }
+        rows.extend(blank());
+        rows.push(Row::Centred(answer_keys()));
+        rows
+    }
+
+    /// The rows framed as wide as the widest of them, if every one fits the
+    /// text column. Every row is cut or wrapped to that width; one that is
+    /// not is refused here rather than drawn, since the frame pads each row
+    /// to the box by subtraction.
+    fn framed(self) -> Option<Vec<Vec<Span>>> {
+        let (text_width, roomy) = (self.text_width, self.roomy);
+        let rows = self.rows();
+        let widest = rows.iter().map(Row::width).max().expect("not empty");
+        (widest <= text_width).then(|| frame(rows, widest, roomy))
+    }
+}
+
+/// `content`, whose widest row is `widest` columns, in the box: border,
+/// title and padding, with margins around it.
+/// When `roomy`, a padding row inside each border and a margin row outside.
+fn frame(content: Vec<Row>, widest: usize, roomy: bool) -> Vec<Vec<Span>> {
+    let inner_width = widest + 2 * PADDING;
+    let margin = span(Style::Plain, " ".repeat(MARGIN));
+    let framed = |inside: Vec<Span>| -> Vec<Span> {
+        let pad = inner_width - PADDING - spans_width(&inside);
+        let mut row = vec![
+            margin.clone(),
+            span(Style::Border, "│"),
+            span(Style::Plain, " ".repeat(PADDING)),
+        ];
+        row.extend(inside);
+        row.push(span(Style::Plain, " ".repeat(pad)));
+        row.push(span(Style::Border, "│"));
+        row.push(margin.clone());
+        row
+    };
+    let title = format!("─ {TITLE} ");
+    let top = vec![
+        margin.clone(),
+        span(Style::Border, "╭─ "),
+        span(Style::Title, TITLE),
+        span(
+            Style::Border,
+            format!(" {}╮", "─".repeat(inner_width - columns(&title))),
+        ),
+        margin.clone(),
+    ];
+    let bottom = vec![
+        margin.clone(),
+        span(Style::Border, format!("╰{}╯", "─".repeat(inner_width))),
+        margin.clone(),
+    ];
+    let box_width = inner_width + 2 + 2 * MARGIN;
+    let margin_row = vec![span(Style::Plain, " ".repeat(box_width))];
+
+    let mut lines = Vec::new();
+    if roomy {
+        lines.push(margin_row.clone());
+    }
+    lines.push(top);
+    if roomy {
+        lines.push(framed(Vec::new()));
+    }
+    lines.extend(content.into_iter().map(|row| framed(row.placed(widest))));
+    if roomy {
+        lines.push(framed(Vec::new()));
+    }
+    lines.push(bottom);
+    if roomy {
+        lines.push(margin_row);
+    }
+
+    lines
+}
+
+/// Draws a prompt laid out as `lines`; the only way a prompt reaches the
+/// terminal. The terminal is first put in the one state the drawing
+/// assumes (`DRAWING_STATE`: no origin mode, the whole screen as scroll
+/// region, so absolute cursor moves count from the screen's corner) and
+/// the one input form a prompt reads (`PROMPT_INPUT`). Then the cursor is
+/// hidden, each line placed with an absolute cursor move, and attributes
+/// reset after. Last comes `PROMPT_DRAWN_QUERY`, whose reply lets keys
+/// answer.
+pub fn draw(lines: &[PromptLine]) -> Vec<u8> {
+    let mut out = format!("{DRAWING_STATE}{PROMPT_INPUT}\x1b[0m\x1b[?25l");
+    for line in lines {
+        // DECSWL (`ESC # 5`, xterm "Control Sequences"): the row is drawn
+        // single width even if the program made it double width or height,
+        // which would push the end of the row (the host, the answer keys)
+        // off the screen. libghostty-vt 1.1.0 ignores line attributes
+        // (`stream.zig` takes only `ESC # 8`), so the repaint cannot give a
+        // program's double-width rows back.
+        out.push_str(&format!("\x1b[{};{}H\x1b#5", line.row + 1, line.col + 1));
+        for s in &line.spans {
+            out.push_str(&format!("\x1b[{}m{}", s.style.sgr(), s.text));
+        }
+        out.push_str("\x1b[0m");
+    }
+    out.push_str(PROMPT_DRAWN_QUERY);
+    out.into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal_protocol::tests::{made_up_key, made_up_request};
+    use unicode_width::UnicodeWidthStr;
+
+    /// The text of `line`, without its styles.
+    fn text(line: &PromptLine) -> String {
+        line.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    fn argv(command: &str) -> Vec<String> {
+        shell_words::split(command).unwrap()
+    }
+
+    fn request(comment: &str, chain: &[&str]) -> ShownRequest {
+        made_up_request(comment, chain.iter().map(|c| argv(c)).collect()).shown()
+    }
+
+    /// The rows as drawn, without styles, on a screen of the given size;
+    /// blank rows above and below the box are left out.
+    fn picture(request: &ShownRequest, rows: u16, cols: u16) -> String {
+        let lines = layout(request, rows, cols).unwrap();
+        let mut screen = vec![" ".repeat(usize::from(cols)); usize::from(rows)];
+        for line in &lines {
+            let row = &mut screen[usize::from(line.row)];
+            let before: String = row.chars().take(usize::from(line.col)).collect();
+            let drawn = text(line);
+            let after: String = row
+                .chars()
+                .skip(usize::from(line.col) + drawn.chars().count())
+                .collect();
+            *row = format!("{before}{drawn}{after}");
+        }
+        let rows: Vec<&str> = screen.iter().map(|r| r.trim_end()).collect();
+        rows.join("\n").trim_matches('\n').to_owned()
+    }
+
+    fn git_push() -> ShownRequest {
+        request(
+            "demo@laptop",
+            &[
+                "git push origin main",
+                "ssh git@example.org \"git-receive-pack 'demo/project.git'\"",
+            ],
+        )
+    }
+
+    fn deploy() -> ShownRequest {
+        request(
+            "",
+            &[
+                "make deploy",
+                "sh -c 'rsync -az build/ deploy@example.org:/srv/www/demo/'",
+                "rsync -az build/ deploy@example.org:/srv/www/demo/",
+                "ssh -l deploy example.org rsync --server -logDtprze.iLsfxCIvu . /srv/www/demo/",
+            ],
+        )
+    }
+
+    #[test]
+    fn on_a_roomy_screen_every_field_shows_in_full() {
+        let expected = [
+            " ╭─ sshure ─────────────────────────────────────────────────────────────────╮",
+            " │                                                                          │",
+            " │  Allow use of SSH key?                                                   │",
+            " │                                                                          │",
+            " │  Key       demo@laptop  ED25519                                          │",
+            " │            SHA256:3f9aQm1x0pVd2Lr8u7Kc41eZbN6yTqWj5sHgFo0c41e            │",
+            " │                                                                          │",
+            " │  Asked by  git push origin main                                          │",
+            " │            └─ ssh git@example.org \"git-receive-pack 'demo/project.git'\"  │",
+            " │                                                                          │",
+            " │                        [y] Allow      [n] Refuse                         │",
+            " │                                                                          │",
+            " ╰──────────────────────────────────────────────────────────────────────────╯",
+        ];
+        assert_eq!(picture(&git_push(), 24, 80), expected.join("\n"));
+    }
+
+    #[test]
+    fn on_a_small_screen_long_fields_wrap_and_blank_rows_go() {
+        let expected = [
+            " ╭─ sshure ────────────────────────────────────╮",
+            " │  Allow use of SSH key?                      │",
+            " │  Key       demo@laptop  ED25519             │",
+            " │            SHA256:3f9aQm1x0pVd2Lr8u7Kc41eZ  │",
+            " │            bN6yTqWj5sHgFo0c41e              │",
+            " │  Asked by  git push origin main             │",
+            " │            └─ ssh git@example.org           │",
+            " │               \"git-receive-pack             │",
+            " │               'demo/project.git'\"           │",
+            " │          [y] Allow      [n] Refuse          │",
+            " ╰─────────────────────────────────────────────╯",
+        ];
+        assert_eq!(picture(&git_push(), 12, 50), expected.join("\n"));
+    }
+
+    #[test]
+    fn when_the_chain_does_not_fit_its_middle_is_folded() {
+        let shown = picture(&deploy(), 11, 40);
+        assert!(shown.contains("Asked by  make deploy"), "{shown}");
+        assert!(shown.contains("⋯ 2 more"), "{shown}");
+        assert!(shown.contains("└─ ssh -l"), "{shown}");
+        assert!(!shown.contains("sh -c"), "{shown}");
+    }
+
+    #[test]
+    fn spare_rows_go_first_to_the_host_a_forwarded_request_came_from() {
+        use crate::terminal_protocol::{HostKey, KeyName};
+        let mut request = made_up_request("demo@laptop", vec![argv("ssh -A devbox")]);
+        let host = |fingerprint: &str| {
+            HostKey::Known(KeyName {
+                algorithm: "ED25519".to_owned(),
+                fingerprint: fingerprint.to_owned(),
+            })
+        };
+        request.forwarded_from = vec![host("SHA256:made-up-near"), host("SHA256:made-up-far")];
+        let width = 30;
+        let entries = chain_entries(&request.shown(), width);
+        assert_eq!(entries.len(), 3);
+        assert!(entries[1..].iter().all(|e| e.text_rows(width).len() > 1));
+        // One row each, and the one spare row to the last entry.
+        let rows: Vec<String> = chain_rows(&entries, width, 4)
+            .unwrap()
+            .iter()
+            .map(|row| row.iter().map(|s| s.text.as_str()).collect())
+            .collect();
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(rows[0].contains("ssh -A devbox"), "{rows:?}");
+        assert!(rows[1].contains("…"), "{rows:?}");
+        assert!(rows[2].contains("a program on"), "{rows:?}");
+        assert!(rows[3].contains("SHA256:made-up-far"), "{rows:?}");
+    }
+
+    #[test]
+    fn a_forwarded_request_shows_the_host_it_came_from_last() {
+        let mut forwarded = made_up_request("demo@laptop", vec![argv("ssh -A devbox")]);
+        forwarded.forwarded_from = vec![crate::terminal_protocol::HostKey::Known(
+            crate::terminal_protocol::KeyName {
+                algorithm: "ED25519".to_owned(),
+                fingerprint: "SHA256:made-up".to_owned(),
+            },
+        )];
+        let shown = picture(&forwarded.shown(), 12, 80);
+        assert!(shown.contains("Asked by  ssh -A devbox"), "{shown}");
+        assert!(
+            shown.contains("└─ a program on the host with key ED25519 SHA256:made-up"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_padded_command_line_still_shows_its_host() {
+        let padded = format!("ssh -o SetEnv=X={} demo.example.org", "x".repeat(300));
+        let shown = picture(&request("demo@laptop", &["sh", &padded]), 12, 50);
+        assert!(shown.contains("demo.example.org"), "{shown}");
+        assert!(shown.contains("└─ ssh -o"), "{shown}");
+        assert!(shown.contains("…xxx"), "{shown}");
+    }
+
+    #[test]
+    fn the_process_that_asked_gets_spare_rows_first() {
+        // 12 rows: 7 around the chain (the fingerprint takes 2 at this
+        // width), so 5 for the chain: one per process and one more for ssh.
+        let shown = picture(&deploy(), 12, 60);
+        let ssh_rows = shown
+            .lines()
+            .skip_while(|l| !l.contains("└─ ssh"))
+            .take_while(|l| !l.contains("[y]"))
+            .count();
+        assert_eq!(ssh_rows, 2, "{shown}");
+    }
+
+    /// On every screen up to `max_rows` x `max_cols`, `request`'s prompt is
+    /// refused or drawn inside it as a box of equal rows, with the last
+    /// column free (no wrap, no scroll).
+    fn assert_fits_or_is_refused(request: &ShownRequest, max_rows: u16, max_cols: u16) {
+        for rows in 1..=max_rows {
+            for cols in 1..=max_cols {
+                let Ok(lines) = layout(request, rows, cols) else {
+                    continue;
+                };
+                let width = columns(&text(&lines[0]));
+                for line in &lines {
+                    assert!(line.row < rows, "{rows}x{cols}");
+                    // No narrower than unicode-width measures the string,
+                    // as a terminal may draw it.
+                    assert!(text(line).width() <= width, "{rows}x{cols}");
+                    assert_eq!(columns(&text(line)), width, "{rows}x{cols}");
+                    assert!(usize::from(line.col) + width < usize::from(cols));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_size_either_fits_inside_the_screen_or_is_refused() {
+        for request in [
+            git_push(),
+            deploy(),
+            request("", &[]),
+            // Emoji with a variation selector (U+FE0F), a keycap and a
+            // joined sequence: their width as a string differs from the sum
+            // of their characters.
+            request(
+                &"\u{2764}\u{FE0F}".repeat(30),
+                &[
+                    "git commit -m '\u{2714}\u{FE0F} 1\u{FE0F}\u{20E3} \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}'",
+                ],
+            ),
+            // A word followed by a run of spaces inside quotes: the spaces
+            // must not be carried past the row's width.
+            request(
+                "k",
+                &[&format!(
+                    "sh -c 'echo {}{}'",
+                    "a".repeat(40),
+                    " ".repeat(30)
+                )],
+            ),
+            // A comment of zero-width characters only.
+            request("\u{200B}\u{200B}", &["git push"]),
+        ] {
+            // A refusal must mean a small screen, not a layout that failed.
+            assert!(layout(&request, 40, 120).is_ok(), "{request:?}");
+            assert_fits_or_is_refused(&request, 40, 120);
+        }
+    }
+
+    #[test]
+    fn the_narrowest_text_column_holds_the_labels() {
+        assert!(spans_width(&answer_keys()) > LABEL_WIDTH);
+    }
+
+    #[test]
+    fn the_notice_leaves_the_last_column_free() {
+        for cols in 1..=120 {
+            let lines = notice(ScreenTooSmall { cols });
+            let width = text(&lines[0]).width();
+            assert!(width < usize::from(cols), "{cols} columns: {width}");
+        }
+    }
+
+    #[test]
+    fn every_action_fits_the_smallest_screen() {
+        for action in [
+            Action::Sign(made_up_key("k")),
+            Action::Remove(made_up_key("k")),
+            Action::RemoveAll,
+            Action::RemoveSmartcard {
+                provider: "/opt/Made Up Reader/lib/made-up-pkcs11.so".to_owned(),
+            },
+            Action::Lock,
+        ] {
+            let mut request = made_up_request("k", vec![argv("git push")]);
+            request.action = action;
+            let request = request.shown();
+            assert!(layout(&request, 24, 34).is_ok(), "{request:?}");
+            assert_fits_or_is_refused(&request, 24, 60);
+        }
+    }
+
+    #[test]
+    fn the_smallest_screens_that_hold_a_prompt() {
+        let r = request("k", &["git push"]);
+        assert!(layout(&r, 24, 34).is_ok());
+        assert_eq!(layout(&r, 24, 33), Err(ScreenTooSmall { cols: 33 }));
+        // Question, key, fingerprint (4 rows at this width), one command,
+        // answer keys, two borders.
+        assert!(layout(&r, 10, 34).is_ok());
+        assert_eq!(layout(&r, 9, 34), Err(ScreenTooSmall { cols: 34 }));
+    }
+
+    #[test]
+    fn a_shown_request_puts_no_control_or_bidi_character_on_the_screen() {
+        let mut request = made_up_request(
+            "a\x1b[2Jb\u{202E}c",
+            vec![vec!["echo".to_owned(), "\x07\u{2066}".to_owned()]],
+        );
+        let Action::Sign(key) = &mut request.action else {
+            unreachable!("a made-up request signs")
+        };
+        key.name.fingerprint = "SHA256:x\u{9b}y".to_owned();
+        let shown = picture(&request.shown(), 24, 80);
+        assert!(shown.contains("a?[2Jb?c"), "{shown}");
+        assert!(shown.contains("SHA256:x?y"), "{shown}");
+        assert!(shown.contains("echo '??'"), "{shown}");
+        assert!(!shown.chars().any(|c| c.is_control() && c != '\n'));
+    }
+
+    #[test]
+    fn each_action_asks_its_own_question() {
+        let asking = |action: Action| {
+            let mut request = made_up_request("demo@laptop", vec![argv("ssh-add -D")]);
+            request.action = action;
+            picture(&request.shown(), 24, 80)
+        };
+        let remove = asking(Action::Remove(made_up_key("demo@laptop")));
+        assert!(
+            remove.contains("Remove this SSH key from the agent?"),
+            "{remove}"
+        );
+        assert!(remove.contains("Key       demo@laptop"), "{remove}");
+        let all = asking(Action::RemoveAll);
+        assert!(
+            all.contains("Remove every SSH key from the agent?"),
+            "{all}"
+        );
+        assert!(!all.contains("Key "), "{all}");
+        assert!(all.contains("Asked by  ssh-add -D"), "{all}");
+        let reader = asking(Action::RemoveSmartcard {
+            provider: "/usr/lib/made-up-pkcs11.so".to_owned(),
+        });
+        assert!(
+            reader.contains("Reader    /usr/lib/made-up-pkcs11.so"),
+            "{reader}"
+        );
+        let lock = asking(Action::Lock);
+        assert!(lock.contains("Lock the SSH agent?"), "{lock}");
+    }
+
+    #[test]
+    fn every_row_is_drawn_single_width() {
+        let lines = layout(&git_push(), 24, 80).unwrap();
+        let drawn = String::from_utf8(draw(&lines)).unwrap();
+        assert_eq!(drawn.matches("H\x1b#5").count(), lines.len(), "{drawn:?}");
+    }
+
+    #[test]
+    fn the_answer_keys_are_coloured() {
+        let drawn = String::from_utf8(draw(&layout(&git_push(), 24, 80).unwrap())).unwrap();
+        assert!(drawn.contains(&format!("\x1b[{}m[y]", Style::AllowKey.sgr())));
+        assert!(drawn.contains(&format!("\x1b[{}m[n]", Style::RefuseKey.sgr())));
+        assert_ne!(Style::AllowKey.pen(), Style::RefuseKey.pen());
+        assert!(drawn.ends_with(&format!("\x1b[0m{PROMPT_DRAWN_QUERY}")));
+    }
+
+    /// The WCAG 2.2 contrast ratio of two colours ("contrast ratio" and
+    /// "relative luminance" in its glossary).
+    fn contrast(a: Rgb, b: Rgb) -> f64 {
+        let luminance = |rgb: Rgb| {
+            let linear = |c: u8| {
+                let c = f64::from(c) / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2])
+        };
+        let (l1, l2) = (luminance(a), luminance(b));
+        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    }
+
+    #[test]
+    fn every_text_colour_stands_out_from_the_background() {
+        use Style::*;
+        for style in [
+            Plain, Border, Title, Question, Label, Emphasis, Muted, AllowKey, RefuseKey,
+        ] {
+            let ratio = contrast(style.pen().0, BACKGROUND);
+            assert!(ratio >= 4.5, "{style:?}: {ratio:.2}");
+        }
+    }
+
+    #[test]
+    fn every_cell_is_drawn_in_its_own_colours() {
+        // Hidden behind the program's colours otherwise: every text after a
+        // style change sets both colours, until the reset after each row.
+        let drawn = String::from_utf8(draw(&layout(&git_push(), 24, 80).unwrap())).unwrap();
+        let rows = drawn.split("\x1b#5").skip(1);
+        for row in rows {
+            let row = row.split("\x1b[0m\x1b[").next().unwrap();
+            for styled in row.split("\x1b[").filter(|s| !s.is_empty()) {
+                assert!(
+                    styled.starts_with('0')
+                        && styled.contains(";38;2;")
+                        && styled.contains(";48;2;"),
+                    "{styled:?}"
+                );
+            }
+        }
+    }
+}
