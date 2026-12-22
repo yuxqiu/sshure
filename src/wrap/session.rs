@@ -13,7 +13,6 @@
 //! (see `docs/DECISIONS.md`).
 
 use std::collections::VecDeque;
-use std::num::NonZeroU16;
 
 use libghostty_vt::Terminal;
 
@@ -96,12 +95,9 @@ struct Paused<C> {
     /// Program output that arrived during the prompt, not yet acknowledged.
     held_output: Option<Vec<u8>>,
     /// The terminal's latest size, if it changed during the prompt: the
-    /// program gets it when it is let go. A program may ask the terminal
-    /// something when its size changes (Lig asks where the cursor went and
-    /// waits 200 ms for the answer, Lig fca2eb7 `src/session.rs`,
-    /// `CURSOR_REPORT_WAIT`); asked while its output is held, the question
-    /// would reach the terminal only after the prompt, and the late answer
-    /// would reach whatever reads the pty then as typed text.
+    /// program gets it when it is let go, so that what it asks the
+    /// terminal on a resize is answered in time (`docs/DECISIONS.md`,
+    /// "The program pauses while a prompt is up").
     resized: Option<TerminalSize>,
 }
 
@@ -117,7 +113,7 @@ impl<C> Paused<C> {
 }
 
 impl<C> Session<C> {
-    /// A session for a terminal of `rows` x `cols`, and what to write to
+    /// A session for a terminal of `size`, and what to write to
     /// the terminal before anything else. Where prompts can be shown, that
     /// is the query from `DueReplies::start`, which asks whether the
     /// terminal's alternate screen is free; where they cannot, nothing, so
@@ -127,14 +123,14 @@ impl<C> Session<C> {
     /// (`PromptScreen::Alternate`) when the terminal's is free, and leaving
     /// that gives the main screen back as the terminal has it, text from
     /// before the wrapper included.
-    pub fn start(rows: NonZeroU16, cols: NonZeroU16, prompts: Prompts) -> (Self, Vec<Effect<C>>) {
+    pub fn start(size: TerminalSize, prompts: Prompts) -> (Self, Vec<Effect<C>>) {
         let (replies, query) = DueReplies::start(prompts);
         let start = query
             .map(|query| Effect::ToTerminal(query.into_bytes()))
             .into_iter()
             .collect();
         let session = Self {
-            model: screen_model(rows.get(), cols.get()),
+            model: screen_model(size.rows.get(), size.cols.get()),
             whole: WholeSequences::default(),
             state: PromptState::Passing,
             input: TerminalInput::default(),
@@ -376,18 +372,10 @@ mod tests {
     use crate::wrap::screen::tests::{OBSERVED_EXTRAS, formatted};
     use crate::wrap::terminal::tests::made_up_size;
 
-    fn size(rows: u16, cols: u16) -> (NonZeroU16, NonZeroU16) {
-        (
-            NonZeroU16::new(rows).unwrap(),
-            NonZeroU16::new(cols).unwrap(),
-        )
-    }
-
     /// A session whose terminal has answered the start query with `replies`.
     fn session_answered(rows: u16, cols: u16, replies: &[u8]) -> Session {
-        let (rows, cols) = size(rows, cols);
         let terminal = crate::wrap::replies::TerminalKind::Other;
-        let (mut s, query) = Session::start(rows, cols, Prompts::Shown(terminal));
+        let (mut s, query) = Session::start(made_up_size(rows, cols), Prompts::Shown(terminal));
         assert!(
             matches!(query.as_slice(), [Effect::ToTerminal(_)]),
             "{query:?}"
@@ -398,8 +386,7 @@ mod tests {
 
     #[test]
     fn a_terminal_without_prompts_is_asked_nothing_and_every_key_passes() {
-        let (rows, cols) = size(24, 80);
-        let (mut s, start) = Session::start(rows, cols, Prompts::Never);
+        let (mut s, start) = Session::start(made_up_size(24, 80), Prompts::Never);
         assert_eq!(start, []);
         // A program's own query gets its reply, split or whole, and an Esc
         // key reaches it at once.
@@ -842,14 +829,14 @@ mod tests {
         effects
             .iter()
             .filter_map(|effect| match effect {
-                Effect::ResizeProgram(size) => Some(size.clone()),
+                Effect::ResizeProgram(size) => Some(*size),
                 _ => None,
             })
             .collect()
     }
 
     #[test]
-    fn the_program_gets_a_size_from_during_prompts_when_it_is_let_go() {
+    fn a_resize_during_prompts_reaches_the_program_when_it_is_let_go() {
         let mut s = session(24, 80);
         assert_eq!(
             program_sizes(&s.resize(made_up_size(25, 80))),

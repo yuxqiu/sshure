@@ -344,7 +344,7 @@ fn serve_program(wrapped: Wrapped) -> anyhow::Result<ExitCode> {
         }
         None => Prompts::Never,
     };
-    let (mut session, start) = Session::start(size.rows, size.cols, prompts);
+    let (mut session, start) = Session::start(size, prompts);
     io.carry_out(start)?;
     let ended = serve(&mut session, &mut io, &event_rx).unwrap_or_else(Ended::Failed);
     // Every way out refuses what is still open, with the reason, and leaves
@@ -581,7 +581,7 @@ impl Io {
 mod tests {
     use super::*;
     use crate::terminal_protocol::tests::made_up_request;
-    use std::num::NonZeroU16;
+    use crate::wrap::terminal::tests::made_up_size;
 
     #[test]
     fn the_program_gets_the_agent_and_the_wrappers_process() {
@@ -605,8 +605,7 @@ mod tests {
     };
 
     fn session() -> Session<UnixStream> {
-        let size = |n| NonZeroU16::new(n).unwrap();
-        Session::start(size(24), size(80), Prompts::Never).0
+        Session::start(made_up_size(24, 80), Prompts::Never).0
     }
 
     #[test]

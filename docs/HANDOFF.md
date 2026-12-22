@@ -1,6 +1,6 @@
 # Handoff
 
-Last updated: 2026-12-22 10:40 UTC
+Last updated: 2026-12-22 11:32 UTC
 
 ## Current state
 
@@ -14,6 +14,18 @@ Last updated: 2026-12-22 10:40 UTC
   cursor went, gave up after 200 ms while sshure held the question, and
   the late answer showed as `;1R` in the shell. Clippy's pedantic
   lints are on (DECISIONS, "Lints").
+- Not committed: text that does not read as itself is shown as its
+  escape (`\n`, `\u{1b}`, a backslash as `\\`) instead of `?`
+  (DECISIONS, "Text from requests"), and cutting and wrapping never
+  split an escape or a grapheme cluster; the answer keys are centred inside
+  the box; the prompt is centred exactly (its left margin was one
+  or two columns narrower), and the layout
+  snapshots draw the screen around the box as `·`, so both margins show.
+  The thermos review's fixes are in too: a unit wider than a row is
+  split by character in `wrap`; the agent sends the raw request and the
+  wrapper escapes it once; the prompt's layout is
+  `src/wrap/prompt/layout.rs`; smaller cleanups (DECISIONS, "Code
+  structure" and "Text from requests").
   - `sshure wrap -- CMD` draws the prompt over the running program. See
     `src/wrap/` and the decisions on the screen model (libghostty-vt),
     whole sequences, pausing, the prompt layout and key input.

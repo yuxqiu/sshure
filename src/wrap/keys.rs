@@ -659,7 +659,7 @@ pub(super) mod tests {
         input.take_after_end(&[b"x", START_REPLIES, b"y"].concat());
         assert!(!input.reply_due());
         let shown = input.prompt_shown();
-        assert!(input.reply_due(), "{}", shown.query.as_str());
+        assert!(input.reply_due(), "{}", shown.query.into_string());
         input.take_after_end(b"\x1b[?62;22c");
         assert!(!input.reply_due());
         assert!(!Input::new(Prompts::Never).reply_due());

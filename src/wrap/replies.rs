@@ -22,8 +22,9 @@ pub const PROMPT_DRAWN_QUERY: &str = "\x1b[c";
 pub struct DrawnQuery(String);
 
 impl DrawnQuery {
-    pub fn as_str(&self) -> &str {
-        &self.0
+    /// The query's text, taken so that it is sent once.
+    pub fn into_string(self) -> String {
+        self.0
     }
 }
 
@@ -239,7 +240,7 @@ mod tests {
     fn drawn_query(term: &str) -> String {
         let terminal = kind(term);
         let mut replies = DueReplies::start(Prompts::Shown(terminal)).0;
-        replies.prompt_drawn().0.as_str().to_owned()
+        replies.prompt_drawn().0.into_string()
     }
 
     #[test]

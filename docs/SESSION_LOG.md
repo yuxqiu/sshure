@@ -1647,3 +1647,54 @@
 
 - v0.1.2 is released at 63d50fe, without the resize fix; the version is
   now 0.1.3 for it.
+
+## 2026-12-22 10:45 UTC
+
+- The prompt's left margin was one or two columns narrower than its
+  right: the layout centred the box on `cols - 1`. It now centres
+  exactly: the widest box leaves two columns (`SPARE_COLS`), and a
+  narrower box is framed one column wider when the columns left over
+  would be odd. The smallest screen for a prompt is 35 columns (was
+  34). The size sweep checks the margins are equal at every size (it
+  fails without the extra column).
+- The layout snapshots now draw the screen around the box as `·` and
+  keep the box's blank margin rows, so both margins show.
+- Proposed, waiting for the owner: show control characters in a command
+  line's arguments as `$'…'` escapes (`$'a\nb'`) instead of `?`.
+- Every character `sanitize` does not show as itself is now written as
+  its escape (`char::escape_default`), and a backslash as `\\` (owner's
+  choice: exact), in every field; a commit message's newline reads `\n`
+  instead of `?`. An argument with both a single quote and a backslash
+  is single-quoted with `\'`; `shell-words` is now a dev-dependency.
+- The answer keys are centred inside the box: their gap grows from 6 to
+  7 columns where that evens the columns around them.
+- Default_Ignorable_Code_Point now comes from `icu_properties` 2.4.0
+  (ICU4X, Unicode 18.0.0) instead of hand-written ranges; the two
+  matched at every code point before the switch.
+- Cutting and wrapping work on units (`shown_text::units`): an escape,
+  or a grapheme cluster by unicode-segmentation. Before, a joined emoji
+  was split across rows, a cut kept half a flag, and a combining mark
+  could follow the "…" alone. The smallest prompt stays 35 columns
+  (owner's choice over falling back to one spare column at 34).
+
+## 2026-12-22 11:32 UTC
+
+- Thermos review of everything since v0.1.2; the owner approved all
+  fixes:
+  - `wrap` split a grapheme cluster wider than the row into rows wider
+    than the box (a long ZWJ emoji run): such a unit is now split by
+    character, and the size sweep includes such input.
+  - The agent escaped a request before sending it and the wrapper
+    escaped it again, so a newline showed as `\\n`: the agent now sends
+    the raw request (`ShownRequest` is not serializable); an
+    agent-to-wrapper test signs a file named with `\n` and `\`.
+  - Cleanups: `Session::start` takes a `TerminalSize` (now `Copy`);
+    `draw` consumes `DrawnQuery` (`into_string`), no lint `expect`;
+    `units` takes `\u` without a whole `{hex}` as two characters; the
+    resize test renamed and named as Evidence; `FAMILY` shared between
+    tests; an exact cut assertion; the layout moved to
+    `src/wrap/prompt/layout.rs` (`prompt.rs` was over 1000 lines).
+- Checks: fmt, clippy (`-D warnings`), doc and the full suite twice after
+  `cargo clean -p sshure` pass. Flake check: see the end of this session's
+  report.
+

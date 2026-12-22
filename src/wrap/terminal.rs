@@ -7,7 +7,7 @@ use anyhow::Context;
 use portable_pty::PtySize;
 use rustix::termios::{self, OptionalActions, Termios};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct TerminalSize {
     pub(super) rows: NonZeroU16,
     pub(super) cols: NonZeroU16,
@@ -32,7 +32,7 @@ impl TerminalSize {
     }
 
     /// The same size, for the program's pty.
-    pub(super) fn pty(&self) -> PtySize {
+    pub(super) fn pty(self) -> PtySize {
         PtySize {
             rows: self.rows.get(),
             cols: self.cols.get(),

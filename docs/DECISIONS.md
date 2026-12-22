@@ -1197,7 +1197,7 @@ Decided: 2026-12-20; last changed: 2026-12-22.
   its end on its last row, or its start and end when it has one row.
   `ChainEntry::text_rows` is the one place an entry's rows are counted.
 - The rows are laid out once, in the widest text column the screen
-  allows (`prompt::value_width` is the one rule for the value column),
+  allows (`prompt::layout::value_width` is the one rule for the value column),
   and `Content::framed` frames them at the widest row, or one column
   wider so the columns left over stay even. The label column
   and the key row's gap are derived from their strings, the rows around
@@ -1734,6 +1734,13 @@ Decided: 2026-12-20; last changed: 2026-12-22.
 - Keeping the raw output in memory during the prompt and replaying it
   after a repaint of the pre-prompt screen: exact, but memory grows for
   as long as the prompt waits for a person.
+
+**Evidence**
+- `output_during_a_prompt_waits_for_the_answer`;
+  `ending_during_a_prompt_restores_the_screen_and_shows_held_output`;
+  `a_resize_during_prompts_reaches_the_program_when_it_is_let_go` (several
+  resizes over two prompts give the program the last size, once, after
+  the last answer); `a_resize_that_makes_the_prompt_unfit_keeps_the_program_paused`.
 
 **Open**
 - The program's output stops while a person decides (a spinner freezes).
@@ -3120,7 +3127,10 @@ Decided: 2026-12-20; last changed: 2026-12-22.
   needed, as every resize redraws the prompt. A prompt's paused state is
   one `Paused { waiting, held_output, resized }`. The queries and due replies are
   `wrap/replies.rs`; key routing is `wrap/keys.rs`, and cutting a read
-  into pieces `wrap/keys/pieces.rs`; where a program's
+  into pieces `wrap/keys/pieces.rs`. The prompt's look, its notice and
+  its drawing are `wrap/prompt.rs`, its layout for a screen size
+  `wrap/prompt/layout.rs`, and measuring, cutting and wrapping its text
+  `wrap/prompt/text.rs`. Where a program's
   requests go is `wrap/program_agent.rs`. The crate has four `unsafe`
   blocks, each with its `SAFETY` comment: `wrap::master_fd` borrows the
   pty master's descriptor for as long as the master is borrowed; the
@@ -3185,8 +3195,10 @@ Decided: 2026-12-20; last changed: 2026-12-22.
   the ending phase drops a request or ignores its end.
 
 **Rejected**
-- Splitting `wrap/prompt.rs` into style and chain modules: optional, not
-  done.
+- Splitting `wrap/prompt.rs` into style and chain modules: the layout
+  moved to `prompt/layout.rs` instead (thermos review, 2026-12-22), which
+  brought the file under 1000 lines; the chain rows share the layout's
+  widths and stay with it.
 - Keeping the prompt's layout (`session::View`) as a cache: nothing
   measured needed it; the layout runs again only when Yes is typed.
 - `RequestId` as a newtype; a helper for writing every refusal (now
