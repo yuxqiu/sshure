@@ -68,8 +68,8 @@
    For nushell, in `config.nu`:
 
    ```nu
-   let sshure_socket = (^sshure session-socket)
-   if ($sshure_socket | is-empty) { hide-env -i SSH_AUTH_SOCK } else { $env.SSH_AUTH_SOCK = $sshure_socket }
+   let sshure_startup = (^sshure shell-init nu | from json)
+   if $sshure_startup.exec != null { exec ($sshure_startup.exec | first) ...($sshure_startup.exec | skip 1) } else if $sshure_startup.SSH_AUTH_SOCK == null { hide-env -i SSH_AUTH_SOCK } else { $env.SSH_AUTH_SOCK = $sshure_startup.SSH_AUTH_SOCK }
    ```
 
    Each sets
@@ -100,16 +100,17 @@
    Then `systemctl --user enable --now sshure-environment`. Their
    requests are asked about in the askpass window.
 
-4. Start your terminals inside `sshure wrap`, as [the guide](guide.md#which-terminals-show-prompts) describes,
-   or have your shell do it: use these lines in place of step 3's, as
-   the first lines of your startup files, since the shell starts again
-   before the lines after them run:
+4. Have your shell start inside `sshure wrap`, so its terminal shows
+   prompts: use these lines in place of step 3's, as the first lines of
+   your startup files, since the shell starts again before the lines
+   after them run:
 
    - bash: first in the login file step 3 names (`~/.bash_profile` or
      `~/.profile`), and first in `~/.bashrc` (for shells that are not
      login shells);
    - zsh: first in `~/.zshenv`;
-   - fish: first in `config.fish`.
+   - fish: first in `config.fish`;
+   - nushell: first in `config.nu`.
 
    ```sh
    eval "$(sshure shell-init bash --wrap $$)"     # zsh: shell-init zsh
@@ -117,6 +118,11 @@
 
    ```fish
    eval (sshure shell-init fish --wrap $fish_pid | string collect)
+   ```
+
+   ```nu
+   let sshure_startup = (^sshure shell-init nu --wrap $nu.pid | from json)
+   if $sshure_startup.exec != null { exec ($sshure_startup.exec | first) ...($sshure_startup.exec | skip 1) } else if $sshure_startup.SSH_AUTH_SOCK == null { hide-env -i SSH_AUTH_SOCK } else { $env.SSH_AUTH_SOCK = $sshure_startup.SSH_AUTH_SOCK }
    ```
 
    It starts the shell again inside `sshure wrap` when it is interactive

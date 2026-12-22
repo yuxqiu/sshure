@@ -1703,3 +1703,17 @@
 
 - 0.1.3 is released; version set to 0.1.4. The escape, units, centring
   and layout-split work (split into three commits) goes into 0.1.4.
+
+## 2026-12-22 14:49 UTC
+
+- `sshure session-socket` removed (owner's request): `sshure shell-init nu`
+  prints a JSON record (`exec`, `SSH_AUTH_SOCK`) that nushell's startup
+  code acts on, so nushell is wrapped too; the module's `shellHook`
+  covers it. New test `the_startup_line_wraps_nushell_once` (fails with
+  `--wrap` left out of the nushell line).
+- DECISIONS records the split: `shell-init` decides whether a shell is
+  wrapped, `wrap` only checks that it can draw prompts; rejected `exec
+  sshure shell-init` without `eval`, and the rule inside `wrap`.
+- Checks: clippy, docs, the full suite and `nix flake check` pass.
+- Next (approved): a wrapper re-registers with a restarted agent and asks
+  for its old socket path back.

@@ -1,12 +1,10 @@
 //! Where a session's SSH key requests go without a terminal of their own
 //! to ask in, by one rule (`SessionEnv::session_socket`): the `SSH_AUTH_SOCK`
-//! the shells' startup files set (`sshure shell-init`, and `sshure
-//! session-socket` for nushell), and the one `sshure wrap` gives a program
-//! it runs without prompts.
+//! the shells' startup files set (`sshure shell-init`), and the one `sshure
+//! wrap` gives a program it runs without prompts.
 
 use std::ffi::OsString;
-use std::io::{IsTerminal, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use crate::socket_dir::{NoSocketDir, SocketDir};
@@ -116,8 +114,7 @@ impl SessionEnv {
 }
 
 /// The session's socket: the `SSH_AUTH_SOCK` a shell or program gets when
-/// no terminal of its own registered with the agent (what `sshure
-/// session-socket` prints). Displayed, the end of the sentence the
+/// no terminal of its own registered with the agent. Displayed, the end of the sentence the
 /// wrapper says it with.
 #[derive(Debug, PartialEq)]
 pub(crate) enum SessionSocket {
@@ -211,24 +208,17 @@ pub(crate) fn say_no_agent(no_agent: &NoAgent) {
 /// without a newline, or nothing, saying why, without one. It exits 0
 /// either way, so a shell's startup does not stop over it (nushell fails
 /// a subexpression whose command fails).
-pub fn print() -> anyhow::Result<()> {
-    match session_socket_here() {
-        Ok(session_socket) => {
-            let mut stdout = std::io::stdout().lock();
-            stdout.write_all(session_socket.socket().as_os_str().as_bytes())?;
-            stdout.flush()?;
-        }
-        Err(no_agent) => say_no_agent(&no_agent),
-    }
-    Ok(())
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::ffi::OsStr;
 
     use super::*;
     use crate::socket_dir::tests::no_socket_dir;
+
+    /// No agent, for a made-up reason.
+    pub(crate) fn no_agent() -> NoAgent {
+        NoAgent(no_socket_dir("made-up: no runtime directory"))
+    }
 
     /// A session whose `SSH_AUTH_SOCK`, if set and not empty, names a file
     /// that is there.

@@ -27,23 +27,19 @@ let
     lib.all (line: lib.hasInfix line manualSetup) (
       lib.splitString "\n" (startupLine ({ sshure = "sshure"; } // args))
     );
-  manualLinesChecked =
-    shownInManual {
-      shell = "nu";
-      wrap = false;
+  manualLinesChecked = lib.all shownInManual (
+    lib.cartesianProduct {
+      shell = [
+        "bash"
+        "fish"
+        "nu"
+      ];
+      wrap = [
+        false
+        true
+      ];
     }
-    && lib.all shownInManual (
-      lib.cartesianProduct {
-        shell = [
-          "bash"
-          "fish"
-        ];
-        wrap = [
-          false
-          true
-        ];
-      }
-    );
+  );
   homeChecked =
     assert manualLinesChecked;
     assert refused (homeWith (withOtherAgent "yubikey-agent" true));
@@ -61,6 +57,7 @@ let
           shells.programs.bash.profileExtra
           shells.programs.zsh.envExtra
           shells.programs.fish.shellInit
+          shells.programs.nushell.extraConfig
         ];
       in
       lib.all (lib.hasInfix " --wrap ") (lines hooked ++ [ hooked.programs.bash.bashrcExtra ])
@@ -205,7 +202,7 @@ in
 
   # The startup code Home Manager writes for sshure sets SSH_AUTH_SOCK
   # right in bash, fish and nushell, with this package's `sshure
-  # shell-init` and, in nushell, `sshure session-socket`.
+  # shell-init`.
   session-socket =
     pkgs.runCommand "sshure-session-socket"
       {

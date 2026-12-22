@@ -9,6 +9,7 @@
   less,
   zsh,
   fish,
+  nushell,
   openssh,
   util-linux,
   # The Rust in rust-toolchain.toml (flake.nix).
@@ -22,6 +23,7 @@ let
     less
     zsh
     fish
+    nushell
     openssh
     util-linux
   ];

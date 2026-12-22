@@ -7,7 +7,7 @@ All options live under `services.sshure`.
 | Option | Default | What it does |
 |---|---|---|
 | `enable` | `false` | Run sshure. |
-| `shellHook` | `false` | Start your bash, zsh and fish shells inside `sshure wrap`, so every terminal shows prompts. |
+| `shellHook` | `false` | Start your bash, zsh, fish and nushell shells inside `sshure wrap`, so every terminal shows prompts. |
 | `askpass` | none | The desktop program that asks about requests from outside your terminals. Without one, those requests are refused. |
 | `backend` | OpenSSH's `ssh-agent` | The agent that holds your keys: `{ program = "..."; }` to start one, or `{ socket = "/path"; }` to use one that is already running. |
 | `package` | this flake's | The sshure package. |
@@ -51,16 +51,9 @@ Some shells are left alone:
   `set-environment -g SSHURE_NO_WRAP 1` in your tmux configuration.
   Programs in such a shell are asked in the askpass window instead.
 
-Without `shellHook`, set the command of your terminal, and of tmux, to
-wrap your shell:
-
-```sh
-sshure wrap -- zsh
-```
-
-```
-set -g default-command "sshure wrap -- zsh"
-```
+Without `shellHook`, put the lines from step 4 of
+[the manual setup](manual-setup.md) at the top of your shell's startup
+files. They follow the rules above.
 
 If the terminal can't be wrapped, or sshure isn't running, `sshure wrap`
 says so and starts your shell anyway, without prompts.

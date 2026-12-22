@@ -167,13 +167,11 @@ fn the_program_gets_the_terminals_socket_and_not_the_inherited_one() {
         &[
             "sh",
             "-c",
-            // `sshure session-socket` (nushell's startup sets
-            // SSH_AUTH_SOCK to it; the other shells' `shell-init` follows
-            // the same rule) keeps the terminal's socket and points any
-            // other socket at the agent's own.
+            // `sshure shell-init` without `--wrap` keeps the terminal's
+            // socket and points any other socket at the agent's own.
             &format!(
-                "export SSH_AUTH_SOCK=\"$({sshure} session-socket)\"; echo \"socket=$SSH_AUTH_SOCK\"; [ \"${wrapper}\" = \"$PPID\" ] && echo started-by-wrapper; \
-                 SSH_AUTH_SOCK=/elsewhere; export SSH_AUTH_SOCK=\"$({sshure} session-socket)\"; echo \"other=$SSH_AUTH_SOCK\"",
+                "eval \"$({sshure} shell-init sh)\"; echo \"socket=$SSH_AUTH_SOCK\"; [ \"${wrapper}\" = \"$PPID\" ] && echo started-by-wrapper; \
+                 SSH_AUTH_SOCK=/elsewhere; eval \"$({sshure} shell-init sh)\"; echo \"other=$SSH_AUTH_SOCK\"",
                 sshure = env!("CARGO_BIN_EXE_sshure"),
                 wrapper = WRAPPER_PID_VARIABLE,
             ),

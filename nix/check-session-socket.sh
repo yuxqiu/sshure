@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs the SSH_AUTH_SOCK startup code Home Manager writes for sshure (bash
-# file $1 and fish file $2, calling `sshure shell-init`; nushell file $3,
-# calling `sshure session-socket`) over each case: check EXPECTED
+# file $1, fish file $2 and nushell file $3, each calling `sshure
+# shell-init`) over each case: check EXPECTED
 # RUNTIME_DIR [VAR=VALUE...]; RUNTIME_DIR "-" leaves XDG_RUNTIME_DIR unset;
 # EXPECTED "unset" is no SSH_AUTH_SOCK, which ssh takes as no agent. A
 # terminal's socket is kept only while it is there: $r is a runtime

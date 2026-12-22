@@ -14,19 +14,23 @@ closed terminal's socket, which becomes a link to the agent's own. See `docs/HAN
 
 ## Layout
 
-One binary, four subcommands:
+One binary, three subcommands:
 
 - `sshure agent`: the agent clients talk to (`SSH_AUTH_SOCK`). It forwards
   every request to a backend `ssh-agent` (which it can start itself) and
   asks for confirmation before each signature, and before keys are
   removed or the agent locked.
-- `sshure wrap -- <shell>`: runs the shell in a pseudo-terminal it owns,
-  keeps a model of the screen, and draws the prompt when the agent asks.
-- `sshure shell-init`: prints the line a shell's startup file runs: it
-  starts an interactive shell again inside `sshure wrap` (with
-  `--wrap`), or sets `SSH_AUTH_SOCK` (a forwarded agent, a wrapped
-  terminal's socket, or the agent's own).
-- `sshure session-socket`: prints that socket alone, for nushell.
+- `sshure shell-init <sh|bash|zsh|fish|nu>`: prints what a shell's
+  startup file runs. It decides whether the shell starts again inside
+  `sshure wrap` (with `--wrap`), and otherwise sets `SSH_AUTH_SOCK` (a
+  forwarded agent, a wrapped terminal's socket, or the agent's own).
+  For nushell, which cannot run printed code, it prints a JSON record
+  that nushell's startup code acts on.
+- `sshure wrap -- <program>`: runs the program in a pseudo-terminal it
+  owns, keeps a model of the screen, and draws the prompt when the
+  agent asks. It does not decide whether a shell should be wrapped
+  (`shell-init` does); it checks only that it can draw prompts on its
+  terminal, and otherwise runs the program without them.
 
 The code lives in a library (`src/lib.rs`); `src/main.rs` is only the
 command line. Integration tests use the library for what agent and wrapper

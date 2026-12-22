@@ -25,16 +25,15 @@ One binary with four subcommands, its code in a library (`src/lib.rs`):
   a socket for its terminal (an agent extension message) and gives it to
   the program as `SSH_AUTH_SOCK`; the agent then sends it each request
   from that socket over the connection.
-- `sshure shell-init` (`src/shell_init.rs`) prints the line a shell's
+- `sshure shell-init` (`src/shell_init.rs`) prints what a shell's
   startup file runs: with `--wrap <shell pid>` it starts an interactive
   shell on a terminal not wrapped yet again inside `sshure wrap`;
   otherwise it sets `SSH_AUTH_SOCK` to the socket
-  `src/session_socket.rs` chooses.
-- `sshure session-socket` prints that socket alone, for nushell. The
-  Home Manager module writes the startup lines into each shell's startup
-  files where Home Manager's own `sshAuthSock` would (see
-  `docs/DECISIONS.md`, "Shell startup: `sshure shell-init` and
-  `sshure session-socket`").
+  `src/session_socket.rs` chooses. For nushell it prints a JSON record
+  of both, which nushell's startup code acts on. The Home Manager module
+  writes the startup lines into each shell's startup files where Home
+  Manager's own `sshAuthSock` would (see `docs/DECISIONS.md`, "Shell
+  startup: `sshure shell-init`").
 - The modules the integration tests use, rather than restating them,
   are listed in `AGENTS.md` ("Layout"). The
   wrapper's side of its channel is `src/wrap/channel.rs`.

@@ -1,5 +1,6 @@
-//! `sshure shell-init`: the line a shell's startup file runs. It either
-//! starts the shell again inside `sshure wrap`, or sets `SSH_AUTH_SOCK`
+//! `sshure shell-init`: what a shell's startup file runs. It decides
+//! whether the shell starts again inside `sshure wrap` (`wrap_command`),
+//! which then only runs it, and otherwise sets `SSH_AUTH_SOCK`
 //! (`session_socket`), so one command decides both, from one reading of
 //! the environment.
 
@@ -16,6 +17,18 @@ use crate::session_socket::{
     NoAgent, SessionSocket, say_no_agent, say_to_a_person, session_socket_here,
 };
 use crate::shell_syntax::{Syntax, quoted};
+
+/// The shell whose startup file runs `sshure shell-init`, by what it
+/// reads: POSIX sh code (bash and zsh too), fish code, or, for nushell,
+/// which cannot run code a command prints, a record its startup code acts
+/// on (`nu_record`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Shell {
+    #[value(alias = "bash", alias = "zsh")]
+    Sh,
+    Fish,
+    Nu,
+}
 use crate::wrapped_terminal::{
     NO_WRAP_VARIABLE, draws_prompts, running_wrapper_here, terminal_device_at,
 };
@@ -195,15 +208,30 @@ fn on_text_console(terminal: u64) -> bool {
     rustix::fs::major(terminal) == 4 && (1..=63).contains(&rustix::fs::minor(terminal))
 }
 
+/// The command that runs `shell` (its program, then its arguments) inside
+/// `sshure wrap`, with sshure at `sshure`.
+fn wrap_argv<'a>(sshure: &'a Path, shell: &'a [OsString]) -> impl Iterator<Item = &'a OsStr> {
+    [sshure.as_os_str(), OsStr::new("wrap"), OsStr::new("--")]
+        .into_iter()
+        .chain(shell.iter().map(OsString::as_os_str))
+}
+
+/// `line` as `shell` reads it.
+pub(crate) fn rendered(line: &StartupLine, shell: Shell) -> anyhow::Result<Vec<u8>> {
+    match shell {
+        Shell::Sh => Ok(code(line, Syntax::Sh)),
+        Shell::Fish => Ok(code(line, Syntax::Fish)),
+        Shell::Nu => nu_record(line),
+    }
+}
+
 /// `line` as `syntax` code.
-pub(crate) fn rendered(line: &StartupLine, syntax: Syntax) -> Vec<u8> {
+fn code(line: &StartupLine, syntax: Syntax) -> Vec<u8> {
     let mut code = Vec::new();
     match line {
         StartupLine::Wrap { sshure, shell } => {
-            code.extend_from_slice(b"exec ");
-            code.extend(quoted(sshure.as_os_str(), syntax));
-            code.extend_from_slice(b" wrap --");
-            for word in shell {
+            code.extend_from_slice(b"exec");
+            for word in wrap_argv(sshure, shell) {
                 code.push(b' ');
                 code.extend(quoted(word, syntax));
             }
@@ -224,14 +252,48 @@ pub(crate) fn rendered(line: &StartupLine, syntax: Syntax) -> Vec<u8> {
     code
 }
 
-/// `sshure shell-init`: prints, as `syntax` code, the line for the startup
-/// file of the shell with process `shell_pid`: with `shell_pid` given, the
+/// `line` for nushell's startup code (`nix/startup-lines.json`, `nu`): a
+/// JSON record of `exec`, the command to run in the shell's place, and
+/// `SSH_AUTH_SOCK`, the value to set; each `null` when there is none, and
+/// a `null` socket unsets it. JSON text is UTF-8 (RFC 8259, section
+/// 8.1), so a word that is not is an error.
+fn nu_record(line: &StartupLine) -> anyhow::Result<Vec<u8>> {
+    let utf8 = |word: &OsStr| {
+        word.to_str().map(str::to_owned).with_context(|| {
+            format!(
+                "{} is not UTF-8, which nushell's startup needs",
+                word.display()
+            )
+        })
+    };
+    let (exec, socket) = match line {
+        StartupLine::Wrap { sshure, shell } => (
+            Some(
+                wrap_argv(sshure, shell)
+                    .map(utf8)
+                    .collect::<anyhow::Result<Vec<_>>>()?,
+            ),
+            None,
+        ),
+        StartupLine::SetSocket(Ok(socket)) => (None, Some(utf8(socket.as_os_str())?)),
+        StartupLine::SetSocket(Err(_)) => (None, None),
+    };
+    let mut record = serde_json::to_vec(&serde_json::json!({
+        "exec": exec,
+        "SSH_AUTH_SOCK": socket,
+    }))?;
+    record.push(b'\n');
+    Ok(record)
+}
+
+/// `sshure shell-init`: prints, as `shell` reads it, the line for the
+/// startup file of the shell with process `shell_pid`: with `shell_pid` given, the
 /// shell is started again inside `sshure wrap` when `wrap_command` says;
 /// otherwise `SSH_AUTH_SOCK` is set where the session's requests go
 /// (`session_socket_here`, read once for both). When the shell cannot be read
 /// or sshure cannot find itself, it says why and still sets
 /// `SSH_AUTH_SOCK`, so the shell does not keep one it inherited.
-pub fn print(syntax: Syntax, shell_pid: Option<u32>) -> anyhow::Result<()> {
+pub fn print(shell: Shell, shell_pid: Option<u32>) -> anyhow::Result<()> {
     let session_socket = session_socket_here();
     let line = match wrap_line(shell_pid, &session_socket) {
         Ok(Some(line)) => line,
@@ -244,7 +306,7 @@ pub fn print(syntax: Syntax, shell_pid: Option<u32>) -> anyhow::Result<()> {
         }
     };
     let mut stdout = std::io::stdout().lock();
-    stdout.write_all(&rendered(&line, syntax))?;
+    stdout.write_all(&rendered(&line, shell)?)?;
     stdout.flush()?;
     Ok(())
 }
@@ -517,27 +579,55 @@ mod tests {
     }
 
     #[test]
-    fn each_line_is_read_back_as_its_words_in_both_syntaxes() {
+    fn each_line_is_read_back_as_its_words_by_each_shell() {
         let wrap = StartupLine::Wrap {
             sshure: "/made up/sshure".into(),
             shell: vec!["/odd 'dir'\\/bash".into(), "-l".into()],
         };
+        let shown =
+            |line: &StartupLine, shell| String::from_utf8(rendered(line, shell).unwrap()).unwrap();
         assert_eq!(
-            rendered(&wrap, Syntax::Sh),
-            b"exec '/made up/sshure' wrap -- '/odd '\\''dir'\\''\\/bash' '-l'\n"
+            shown(&wrap, Shell::Sh),
+            "exec '/made up/sshure' 'wrap' '--' '/odd '\\''dir'\\''\\/bash' '-l'\n"
         );
         assert_eq!(
-            rendered(&wrap, Syntax::Fish),
-            b"exec '/made up/sshure' wrap -- '/odd \\'dir\\'\\\\/bash' '-l'\n"
+            shown(&wrap, Shell::Fish),
+            "exec '/made up/sshure' 'wrap' '--' '/odd \\'dir\\'\\\\/bash' '-l'\n"
+        );
+        assert_eq!(
+            shown(&wrap, Shell::Nu),
+            r#"{"SSH_AUTH_SOCK":null,"exec":["/made up/sshure","wrap","--","/odd 'dir'\\/bash","-l"]}"#.to_owned() + "\n"
         );
         let socket = StartupLine::SetSocket(Ok("/run/made-up/agent.sock".into()));
         assert_eq!(
-            rendered(&socket, Syntax::Sh),
-            b"export SSH_AUTH_SOCK='/run/made-up/agent.sock'\n"
+            shown(&socket, Shell::Sh),
+            "export SSH_AUTH_SOCK='/run/made-up/agent.sock'\n"
         );
         assert_eq!(
-            rendered(&socket, Syntax::Fish),
-            b"set -gx SSH_AUTH_SOCK '/run/made-up/agent.sock'\n"
+            shown(&socket, Shell::Fish),
+            "set -gx SSH_AUTH_SOCK '/run/made-up/agent.sock'\n"
         );
+        assert_eq!(
+            shown(&socket, Shell::Nu),
+            "{\"SSH_AUTH_SOCK\":\"/run/made-up/agent.sock\",\"exec\":null}\n"
+        );
+        let no_agent = StartupLine::SetSocket(Err(crate::session_socket::tests::no_agent()));
+        assert_eq!(shown(&no_agent, Shell::Sh), "unset SSH_AUTH_SOCK\n");
+        assert_eq!(shown(&no_agent, Shell::Fish), "set -e SSH_AUTH_SOCK\n");
+        assert_eq!(
+            shown(&no_agent, Shell::Nu),
+            "{\"SSH_AUTH_SOCK\":null,\"exec\":null}\n"
+        );
+    }
+
+    #[test]
+    fn nushell_is_told_when_a_word_is_not_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+        let wrap = StartupLine::Wrap {
+            sshure: "/made-up/sshure".into(),
+            shell: vec![OsString::from_vec(b"/made-up/n\xffu".to_vec())],
+        };
+        assert!(rendered(&wrap, Shell::Nu).is_err());
+        assert!(rendered(&wrap, Shell::Sh).is_ok());
     }
 }

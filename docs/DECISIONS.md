@@ -193,7 +193,7 @@ Decided: 2026-12-20; last changed: 2026-12-21.
   says relative paths are to be ignored), and a directory owned by this
   user with mode 0700, as the specification requires of it
   (`SocketDir::from_env`, which the agent, the wrapper, `shell-init` and
-  `session-socket` all use). Otherwise another user could listen where
+  the tests all use). Otherwise another user could listen where
   the agent's socket goes, and the keys a person adds through it would
   reach that user; sshure then acts as with no runtime directory. Test:
   `a_runtime_dir_other_users_can_use_is_not_used`, and the `$open` case
@@ -2318,7 +2318,7 @@ Decided: 2026-12-21; last changed: 2026-12-21.
   (a forwarded agent) or `Agent` (the agent's own socket), always
   a socket.
 - One rule decides where requests go without prompts of their own, for
-  shells (`shell-init`, `session-socket`) and for a program the wrapper
+  shells (`shell-init`) and for a program the wrapper
   runs without prompts alike (`SessionEnv::session_socket`): a wrapped
   terminal's socket already in `SSH_AUTH_SOCK` is kept while it is
   there; else a forwarded agent; else the agent's own socket.
@@ -2411,20 +2411,40 @@ Decided: 2026-12-21; last changed: 2026-12-21.
   decided once (`program_env`), and a helper over both would need a
   trait or closures for a four-line loop.
 
-## Shell startup: `sshure shell-init` and `sshure session-socket`
+## Shell startup: `sshure shell-init`
 
 Decided: 2026-12-21; last changed: 2026-12-22.
 
 **What**
-- `sshure shell-init <sh|bash|zsh|fish> [--wrap <shell pid>]` prints one
+- `shell-init` decides and `wrap` carries out (owner's question,
+  2026-12-22): `shell-init` holds the rule for whether a shell runs
+  inside a wrapper, and where its requests go; `sshure wrap` runs the
+  program it is given and checks only that it can draw prompts on its
+  terminal (one terminal on both ends, a `TERM` that draws prompts, a
+  registration with the agent), running the program without prompts
+  when it cannot. `shell-init` uses the wrapper's own check
+  (`draws_prompts`) rather than restating it, so it does not restart a
+  shell into a wrapper that would run it without prompts.
+- `sshure shell-init <sh|bash|zsh|fish|nu> [--wrap <shell pid>]` prints one
   line the shell evaluates (`eval "$(sshure shell-init bash --wrap $$)"`;
   fish: `eval (sshure shell-init fish --wrap $fish_pid | string
   collect)`): with `--wrap`, when the rule says so, `exec` of the wrapper
   with the shell and its arguments; otherwise the line setting
   `SSH_AUTH_SOCK` by the session-socket rule, or unsetting it when there
-  is no agent. Every word is quoted for its shell.
+  is no agent. Every word is quoted for its shell. The `exec` runs the
+  same command in every shell (`shell_init::wrap_argv`).
+- Nushell cannot evaluate code a command prints, so `shell-init nu`
+  prints a JSON record, `{"exec": [...] | null, "SSH_AUTH_SOCK": "..." |
+  null}`, and the nushell lines (the `nu` template) act on it: `exec`
+  with the list spread (nushell 0.117.0 runs `exec` from `config.nu` and
+  replaces the process, measured), else set or hide the variable. JSON
+  text is UTF-8 (RFC 8259, 8.1), so a path that is not is an error
+  there. The lines go first in `config.nu`, read when nushell is
+  interactive; `$nu.pid` is the shell's pid. Test:
+  `the_startup_line_wraps_nushell_once`; `tests/session_socket.rs`
+  reads the socket from the record.
 - Of `session_socket` and `shell_init`, only `shell_init::print` and
-  `session_socket::print` are public, for the command line, with
+  `shell_init::Shell` are public, for the command line, with
   `shell_syntax` (its `Syntax`) and `wrapped_terminal` (the variable
   names, for the tests); the rest is `pub(crate)`, so unused code is
   warned about. `socket_dir` and `terminal_protocol` follow the same
@@ -2573,10 +2593,8 @@ Decided: 2026-12-21; last changed: 2026-12-22.
   restart is not given a dead path); else a forwarded agent in an SSH
   session; else the agent's own socket; with no absolute runtime directory, no socket, and the reason
   goes to standard error only when that is a terminal (exit 0).
-- `sshure session-socket` prints that socket alone, for nushell, which
-  cannot evaluate printed code; with no agent the nushell lines (the
-  `nu` template, which the module writes and `docs/manual-setup.md`
-  shows) hide the variable.
+- With no agent the nushell lines (the `nu` template, which the module
+  writes and `docs/manual-setup.md` shows) hide the variable.
 - The agent replies to a registration only once the terminal's socket
   and everything it serves with are ready, so a wrapper never gives its
   program a socket the agent then drops.
@@ -2593,9 +2611,15 @@ Decided: 2026-12-21; last changed: 2026-12-22.
 
 **Why**
 - One startup call decides both wrapping and `SSH_AUTH_SOCK` (owner's
-  choice): shells already ran `sshure session-socket` at startup, so the
-  wrap rule moved into Rust behind the same call, with one home and unit
-  tests at no extra process.
+  choice): shells already ran a command at startup, so the wrap rule
+  moved into Rust behind the same call, with one home and unit tests at
+  no extra process.
+- The rule lives in `shell-init`, not in `wrap`, because only it runs
+  while the shell's own process is there to read: its arguments (`-c`,
+  `--rcfile`, `-l`), its program and its parents. After `exec` the
+  shell's command line is gone, a "leave it" would mean starting the
+  shell a second time, and a sshure that cannot run would close the
+  terminal; `eval "$(...)"` fails safe, the shell going on.
 - A shell given a command (`bash -ic cmd`) or an rcfile (`nix develop`)
   would run it twice if started again.
 - A tmux server started in a wrapped terminal keeps
@@ -2646,7 +2670,14 @@ Decided: 2026-12-21; last changed: 2026-12-22.
   translation changed meanings (a failed command substitution and
   `test -z` on an unset variable). Both scripts are removed.
 - Earlier: `sshure session-socket` placed by Home Manager's `sshAuthSock`;
-  replaced so one call also decides wrapping.
+  replaced so one call also decides wrapping. It then stayed for
+  nushell alone, printing the socket, and nushell was never wrapped;
+  removed when `shell-init nu` took its place (owner's request,
+  2026-12-22).
+- `exec sshure shell-init` from the startup file, with no `eval` (owner's
+  question): the shell's arguments are gone after `exec`, every shell
+  left unwrapped would start twice, and a failure closes the terminal.
+- Moving the wrap rule into `sshure wrap`: the same costs.
 - A separate subcommand for the wrap rule: a process more per
   interactive shell.
 - Checking that the wrapper is the parent of the shell's session leader:
@@ -2689,7 +2720,7 @@ Decided: 2026-12-21; last changed: 2026-12-21.
   backend, shellHook, askpass}`. `backend` is one tagged value
   (`lib.types.attrTag`): `{ program }` or `{ socket }`, as
   `agent::Backend`; default OpenSSH's `ssh-agent`. `shellHook` (default
-  off) makes interactive bash, zsh and fish start inside the wrapper.
+  off) makes interactive bash, zsh, fish and nushell start inside the wrapper.
 - It runs `sshure agent` as a user service (`Restart=on-failure`, wanted
   by `default.target`, `KillMode=mixed`, systemd.kill(5), systemd 262.2:
   SIGTERM to the main process only), installs the package, and writes the

@@ -1,11 +1,21 @@
 # Handoff
 
-Last updated: 2026-12-22 11:46 UTC
+Last updated: 2026-12-22 14:49 UTC
 
 ## Current state
 
-- v0.1.0 to v0.1.3 are released. Version 0.1.4 is set, not released;
-  since 0.1.3 text that does not read as itself is shown as its escape
+- Not committed (owner's request, 2026-12-22): `sshure session-socket`
+  is removed; `sshure shell-init nu` prints a JSON record nushell's
+  startup code acts on, so nushell is wrapped like bash, zsh and fish
+  (`the_startup_line_wraps_nushell_once`). Tests, clippy and docs
+  and the flake check pass. DECISIONS, "Shell startup:
+  `sshure shell-init`", records why the wrap rule stays in
+  `shell-init` and `wrap` only checks that it can draw prompts.
+- Next, approved: after an agent restart, a wrapper registers with the
+  new agent and asks for its old socket path back, so an open terminal
+  keeps working (the guide still says to reopen terminals).
+- v0.1.0 to v0.1.4 are released. 0.1.4 shows text that does not read
+  as itself as its escape
   (`\n`, `\u{1b}`, a backslash as `\\`) instead of `?` (DECISIONS,
   "Text from requests"); cutting and wrapping never split an escape or
   a grapheme cluster; the prompt and its answer keys are centred
@@ -57,11 +67,11 @@ Last updated: 2026-12-22 11:46 UTC
     colours, the agent starting its backend, a socket per wrapped
     terminal, the Home Manager module, and the README for users (each
     has its DECISIONS entry).
-  - bash, zsh and fish run `sshure shell-init` at startup, which either
-    starts the wrapper or sets `SSH_AUTH_SOCK`; nushell gets
-    `SSH_AUTH_SOCK` from `sshure session-socket`. sshure's Home Manager
-    module writes these lines itself (DECISIONS, "Shell startup:
-    `sshure shell-init` and `sshure session-socket`").
+  - bash, zsh, fish and nushell run `sshure shell-init` at startup,
+    which either starts the wrapper or sets `SSH_AUTH_SOCK`; nushell acts
+    on the JSON record it prints. sshure's Home Manager module writes
+    these lines itself (DECISIONS, "Shell startup: `sshure
+    shell-init`").
   - A request that comes through a forwarded agent (`ssh -A`) names the
     host it came from by its key (owner's choice, its DECISIONS entry).
   - The README is a short front page; the details users need are in
@@ -90,7 +100,7 @@ Last updated: 2026-12-22 11:46 UTC
     about thirty full runs and was not reproduced; it now prints its
     status and screen on failure, and the harness now reads a program's
     output to its end after the exit, a likely cause (DECISIONS, "Shell
-    startup: `sshure shell-init` and `sshure session-socket`", Open).
+    startup: `sshure shell-init`", Open).
   - `README.md` for people; CI (`.github/workflows/ci.yml`) runs
     `nix flake check`: the build with its tests, Clippy, rustfmt and the
     libghostty-vt and Zig version checks (`nix/checks.nix`).
@@ -99,7 +109,8 @@ Last updated: 2026-12-22 11:46 UTC
 
 ## Next actions
 
-1. Release 0.1.4 (owner).
+1. Re-registration after an agent restart (approved; see Current
+   state), then release the CLI and nushell change (owner).
    `docs/RUNBOOK.md` has the release commands.
 2. Owner, deciding: the items under **Open** in each DECISIONS subject.
    The state and API survey's proposals are all built ("Code

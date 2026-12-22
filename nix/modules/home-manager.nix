@@ -118,7 +118,10 @@ in
       # config.fish runs `shellInit` before `loginShellInit` and
       # `interactiveShellInit` (home-manager `modules/programs/fish.nix`).
       fish.shellInit = lib.mkBefore (init "fish" cfg.shellHook);
-      nushell.extraConfig = lib.mkOrder 900 (init "nu" false);
+      # config.nu, which nushell reads when it is interactive (nushell
+      # book, "Configuration"); home-manager `modules/programs/nushell.nix`
+      # writes `extraConfig` there.
+      nushell.extraConfig = lib.mkOrder 900 (init "nu" cfg.shellHook);
     };
     systemd.user.services.set-SSH_AUTH_SOCK = {
       Unit = {

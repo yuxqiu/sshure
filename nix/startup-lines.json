@@ -3,5 +3,6 @@
   "shWrap": " --wrap $$",
   "fish": "eval (@sshure@ shell-init fish@wrap@ | string collect)",
   "fishWrap": " --wrap $fish_pid",
-  "nu": "let sshure_socket = (^@sshure@ session-socket)\nif ($sshure_socket | is-empty) { hide-env -i SSH_AUTH_SOCK } else { $env.SSH_AUTH_SOCK = $sshure_socket }"
+  "nu": "let sshure_startup = (^@sshure@ shell-init nu@wrap@ | from json)\nif $sshure_startup.exec != null { exec ($sshure_startup.exec | first) ...($sshure_startup.exec | skip 1) } else if $sshure_startup.SSH_AUTH_SOCK == null { hide-env -i SSH_AUTH_SOCK } else { $env.SSH_AUTH_SOCK = $sshure_startup.SSH_AUTH_SOCK }",
+  "nuWrap": " --wrap $nu.pid"
 }

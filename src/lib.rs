@@ -6,7 +6,7 @@ pub mod agent;
 pub mod agent_protocol;
 mod poll;
 mod proc;
-pub mod session_socket;
+mod session_socket;
 pub mod shell_init;
 pub mod shell_syntax;
 mod shown_text;

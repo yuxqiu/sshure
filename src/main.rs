@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use sshure::{agent, session_socket, shell_init, wrap};
+use sshure::{agent, shell_init, wrap};
 
 /// An SSH agent proxy that asks "are you sshure?" before every use of a key.
 #[derive(Parser)]
@@ -15,7 +15,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run a program (usually a shell) in a terminal that can show prompts.
+    /// Run a program in a terminal that can show prompts. `shell-init
+    /// --wrap` decides when a shell runs in it, and starts it there.
     Wrap {
         /// The program and its arguments.
         #[arg(required = true, last = true)]
@@ -35,26 +36,23 @@ enum Command {
         #[arg(long, conflicts_with = "backend")]
         backend_socket: Option<PathBuf>,
     },
-    /// Print the line a shell's startup file evaluates: with --wrap, one
+    /// Print what a shell's startup file runs: with --wrap, the command
     /// that starts the shell again inside `sshure wrap` when its terminal
-    /// is not wrapped yet; otherwise one that sets SSH_AUTH_SOCK to the
+    /// is not wrapped yet; otherwise the setting of SSH_AUTH_SOCK to the
     /// socket this session's programs use (a forwarded agent, a wrapped
-    /// terminal's own socket, or else the agent's), or unsets it when
+    /// terminal's own socket, or else the agent's), or its removal when
     /// there is no agent. Bash and zsh: `eval "$(sshure shell-init bash
     /// --wrap $$)"`; fish: `eval (sshure shell-init fish --wrap
-    /// $fish_pid | string collect)`.
+    /// $fish_pid | string collect)`; nushell takes a JSON record (see the
+    /// manual setup).
     ShellInit {
-        /// The language of the line.
-        syntax: sshure::shell_syntax::Syntax,
+        /// The shell, which decides what is printed.
+        shell: shell_init::Shell,
         /// Start the shell with this process id again inside `sshure
         /// wrap` when it is interactive on a terminal not wrapped yet.
         #[arg(long, value_name = "SHELL_PID")]
         wrap: Option<u32>,
     },
-    /// Print the socket this session's programs use as SSH_AUTH_SOCK, as
-    /// `shell-init` sets it, for nushell's startup file; nothing when
-    /// there is no agent.
-    SessionSocket,
 }
 
 fn main() -> ExitCode {
@@ -68,10 +66,9 @@ fn main() -> ExitCode {
             Some(socket) => agent::Backend::Socket(socket),
             None => agent::Backend::Program(backend),
         }),
-        Command::ShellInit { syntax, wrap } => {
-            shell_init::print(syntax, wrap).map(|()| ExitCode::SUCCESS)
+        Command::ShellInit { shell, wrap } => {
+            shell_init::print(shell, wrap).map(|()| ExitCode::SUCCESS)
         }
-        Command::SessionSocket => session_socket::print().map(|()| ExitCode::SUCCESS),
     };
     match result {
         Ok(code) => code,

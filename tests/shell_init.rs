@@ -17,7 +17,11 @@ struct ShellSetup {
     /// The line that prints the marker, in the shell's language, with the
     /// placeholders `with_marks` fills.
     marker: &'static str,
-    /// The shell `sshure shell-init` is told it is (`bash`, `zsh`, `fish`).
+    /// A command, in the shell's language with `with_marks`'s
+    /// placeholders, that prints `in:<SSHURE_WRAPPER_PID>:`.
+    in_marker: &'static str,
+    /// The shell `sshure shell-init` is told it is (`bash`, `zsh`, `fish`,
+    /// `nu`).
     shell: &'static str,
     /// Variables naming the home's configuration, for shells that need them.
     env: &'static [(&'static str, &'static str)],
@@ -26,6 +30,7 @@ struct ShellSetup {
 const BASH: ShellSetup = ShellSetup {
     startup_file: ".bashrc",
     marker: "echo \"rc:${{wrapper}-}.\"",
+    in_marker: "echo \"in:${wrapper}:\"",
     shell: "bash",
     env: &[],
 };
@@ -33,13 +38,24 @@ const BASH: ShellSetup = ShellSetup {
 const ZSH: ShellSetup = ShellSetup {
     startup_file: ".zshrc",
     marker: "echo \"rc:${{wrapper}-}.\"",
+    in_marker: "echo \"in:${wrapper}:\"",
     shell: "zsh",
     env: &[("ZDOTDIR", "")],
 };
 const FISH: ShellSetup = ShellSetup {
     startup_file: ".config/fish/config.fish",
     marker: "echo \"rc:${wrapper}.\"",
+    in_marker: "echo \"in:${wrapper}:\"",
     shell: "fish",
+    env: &[("XDG_CONFIG_HOME", ".config")],
+};
+// nushell reads config.nu when it is interactive; the line `sshure
+// shell-init nu` prints is acted on by the template's own code.
+const NU: ShellSetup = ShellSetup {
+    startup_file: ".config/nushell/config.nu",
+    marker: "print $\"rc:($env.{wrapper}? | default '').\"",
+    in_marker: "print $\"in:($env.{wrapper}):\"",
+    shell: "nu",
     env: &[("XDG_CONFIG_HOME", ".config")],
 };
 
@@ -51,6 +67,7 @@ fn startup_line(shell: &str) -> String {
         serde_json::from_str(include_str!("../nix/startup-lines.json")).unwrap();
     let (template, wrap) = match shell {
         "fish" => (&lines["fish"], &lines["fishWrap"]),
+        "nu" => (&lines["nu"], &lines["nuWrap"]),
         _ => (&lines["sh"], &lines["shWrap"]),
     };
     template
@@ -129,7 +146,7 @@ fn the_startup_line_wraps_once(
     };
     assert!(!inside.is_empty() && inside != outside, "{contents}");
     let wrapper = inside.to_owned();
-    wrapped.type_keys(with_marks("echo \"in:${wrapper}:\"\r").as_bytes());
+    wrapped.type_keys(format!("{}\r", with_marks(setup.in_marker)).as_bytes());
     wrapped.wait_for_screen("the wrapped shell to run a command", |s| {
         s.contents().contains(&format!("in:{wrapper}:"))
     });
@@ -152,6 +169,11 @@ fn the_startup_line_wraps_a_zsh_login_shell_once() {
 #[test]
 fn the_startup_line_wraps_fish_once() {
     the_startup_line_wraps_once(&FISH, &["fish", "-i"], &[]);
+}
+
+#[test]
+fn the_startup_line_wraps_nushell_once() {
+    the_startup_line_wraps_once(&NU, &["nu"], &[]);
 }
 
 /// A shell a login program started (named `-zsh`, with no arguments) is
