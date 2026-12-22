@@ -63,7 +63,15 @@ tag against `Cargo.toml`, builds on Ubuntu 22.04 (x86_64 and aarch64, so the
 binary needs glibc 2.35 or newer), runs `sshure --help` as a smoke test,
 and attaches
 `sshure-vX.Y.Z-<arch>-linux.tar.gz` and its `.sha256`. To rebuild a
-release, run the workflow by hand with its tag.
+release, run the workflow by hand with its tag:
+
+```
+gh workflow run release.yml --ref master -f tag=vX.Y.Z
+```
+
+A local `cargo build` while HEAD carries a release tag fails in
+libghostty-vt's build (`docs/DECISIONS.md`, "Build, packaging, CI and
+release"); set `CARGO_TARGET_DIR` to a directory outside the repository.
 
 The workflows name each action by commit, with its tag in a comment. To
 move one to a newer tag, look the commit up and replace both:

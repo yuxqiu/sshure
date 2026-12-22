@@ -72,21 +72,30 @@ jobs:
           use-cache: false
       - name: Install the Rust in rust-toolchain.toml
         run: rustup toolchain install
+      # The target directory is outside the checkout: libghostty-vt's build
+      # reads its version from git in its source directory, which the build
+      # script unpacks under the target directory, and a tag on HEAD that is
+      # not its own (`v0.1.0`) makes it panic ("tagged releases must be in
+      # vX.Y.Z format matching build.zig", libghostty-vt 1.1.0
+      # src/build/Config.zig). Outside a repository it uses its own version
+      # (GitNotRepository).
       - name: Build
-        run: cargo build --release --locked
+        run: |
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/target" >> "$GITHUB_ENV"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo build --release --locked
       # The tests run in CI (`nix flake check`), with the OpenSSH they need:
       # their ssh-keygen must make ML-DSA keys, which the OpenSSH 8.9 in
       # Ubuntu 22.04 cannot ([unverified] for the exact release that added
       # them; the flake's OpenSSH 10.6p2 makes them).
       - name: Smoke test
-        run: target/release/sshure --help
+        run: '"$CARGO_TARGET_DIR/release/sshure" --help'
       - name: Package
         id: package
         run: |
           name="sshure-${TAG}-${{ matrix.arch }}-linux"
           # docs/ whole, so the README's links and theirs resolve.
           mkdir "$name"
-          cp -r target/release/sshure README.md LICENSE docs "$name/"
+          cp -r "$CARGO_TARGET_DIR/release/sshure" README.md LICENSE docs "$name/"
           tar --create --gzip --file "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
           echo "name=$name" >> "$GITHUB_OUTPUT"

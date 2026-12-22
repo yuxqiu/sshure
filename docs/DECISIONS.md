@@ -2762,8 +2762,14 @@ Decided: 2026-12-20; last changed: 2026-12-22.
 **Open**
 - The toolchain lives in `~/.rustup` (about 750 MB) outside Nix. A cold
   build compiles libghostty-vt with Zig (about 1.5 to 3.5 min).
-- The release workflow runs only on a published release; it has not run
-  yet.
+- libghostty-vt 1.1.0's build reads its version from git in its source
+  directory and panics when HEAD carries a tag other than its own
+  (`src/build/Config.zig`, "tagged releases must be in vX.Y.Z format
+  matching build.zig"). The build script unpacks that source under the
+  target directory, so a build inside this repository at a release tag
+  fails (the first v0.1.0 release run did). The release workflow builds
+  with `CARGO_TARGET_DIR` under `RUNNER_TEMP`, outside the checkout;
+  a local build at a tag needs the same. The Nix build has no `.git`.
 
 ## Docs for users and developers
 
