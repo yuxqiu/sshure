@@ -41,8 +41,22 @@
           )
         );
 
-      # The Rust in rust-toolchain.toml, with Clippy and rustfmt.
-      toolchain = pkgs: pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+      # The Rust version in rust-toolchain.toml, with Clippy and rustfmt for
+      # the checks and without rust-src: with rust-src, rustc writes the
+      # standard library's panic locations as paths into it, and the
+      # package would keep the whole toolchain (RFC 3127; rust-lang/rust
+      # PR 129687, Rust 1.83). The dev shell's rustup installs the file's
+      # full list, rust-src included, for rust-analyzer.
+      toolchain =
+        pkgs:
+        pkgs.rust-bin.fromRustupToolchain {
+          inherit ((builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain) channel;
+          profile = "minimal";
+          components = [
+            "clippy"
+            "rustfmt"
+          ];
+        };
 
       sshure = pkgs: pkgs.callPackage ./nix/package.nix { toolchain = toolchain pkgs; };
 

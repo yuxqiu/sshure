@@ -89,6 +89,10 @@ rustPlatform.buildRustPackage {
     runHook postInstall
   '';
   env.GHOSTTY_ZIG_SYSTEM_DIR = ghosttyZigPackages;
+  # The installed binary needs only glibc and gcc's runtime; a reference
+  # to the toolchain (paths into rust-src, flake.nix `toolchain`) fails
+  # the build.
+  disallowedReferences = [ toolchain ];
   # Zig writes into the source directory it builds, so it gets a
   # writable copy; and it needs a writable home for its caches.
   preBuild = ''

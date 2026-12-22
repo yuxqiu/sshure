@@ -2678,8 +2678,18 @@ Decided: 2026-12-20; last changed: 2026-12-22.
   rustfmt, rust-analyzer and rust-src. Commands run as
   `nix develop -c ...`.
 - Package (`nix/package.nix`, wired by `flake.nix`; checks in
-  `nix/checks.nix`): `rustPlatform.buildRustPackage` with the Rust from
-  `rust-toolchain.toml` through rust-overlay (`fromRustupToolchainFile`).
+  `nix/checks.nix`): `rustPlatform.buildRustPackage` with the Rust
+  version in `rust-toolchain.toml` through rust-overlay
+  (`fromRustupToolchain`, profile `minimal`, with clippy and rustfmt for
+  the checks and without rust-src). With rust-src, rustc writes the
+  standard library's panic locations compiled into sshure as paths into
+  it rather than `/rustc/<hash>` (RFC 3127; rust-lang/rust PR 129687,
+  Rust 1.83), and the package kept the whole toolchain (1.3 GiB);
+  `disallowedReferences = [ toolchain ]` fails the build if it does
+  again. The dev shell's rustup still installs rust-src for
+  rust-analyzer. Rejected: `--remap-path-prefix` or
+  `remove-references-to` (patch the effect, keep the cause); nixpkgs'
+  own `rustPlatform` (not the pinned version).
   libghostty-vt is built by its `vendored` build script from the 1.1.0
   release tarball and the Zig packages published beside it
   (`libghostty-vt-1.1.0-deps.tar.gz`), fetched by Nix and handed over as
