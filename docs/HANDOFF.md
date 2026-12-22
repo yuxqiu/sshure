@@ -1,31 +1,17 @@
 # Handoff
 
-Last updated: 2026-12-22 11:32 UTC
+Last updated: 2026-12-22 11:46 UTC
 
 ## Current state
 
+- v0.1.0 to v0.1.3 are released. Version 0.1.4 is set, not released;
+  since 0.1.3 text that does not read as itself is shown as its escape
+  (`\n`, `\u{1b}`, a backslash as `\\`) instead of `?` (DECISIONS,
+  "Text from requests"); cutting and wrapping never split an escape or
+  a grapheme cluster; the prompt and its answer keys are centred
+  exactly; the prompt's layout is `src/wrap/prompt/layout.rs`.
 - Steps 1 to 3 are implemented and pass their checks, and the package
-  half of step 4 is done. v0.1.0 is released; master (ea6ee0a) is
-  version 0.1.1, whose release is not published yet.
-- v0.1.0, v0.1.1 and v0.1.2 (63d50fe) are released. Version 0.1.3 is
-  set, not released; since 0.1.2 a resize during a prompt reaches the
-  program only after the last answer (DECISIONS, "The program pauses
-  while a prompt is up"): before, Lig asked the terminal where its
-  cursor went, gave up after 200 ms while sshure held the question, and
-  the late answer showed as `;1R` in the shell. Clippy's pedantic
-  lints are on (DECISIONS, "Lints").
-- Not committed: text that does not read as itself is shown as its
-  escape (`\n`, `\u{1b}`, a backslash as `\\`) instead of `?`
-  (DECISIONS, "Text from requests"), and cutting and wrapping never
-  split an escape or a grapheme cluster; the answer keys are centred inside
-  the box; the prompt is centred exactly (its left margin was one
-  or two columns narrower), and the layout
-  snapshots draw the screen around the box as `·`, so both margins show.
-  The thermos review's fixes are in too: a unit wider than a row is
-  split by character in `wrap`; the agent sends the raw request and the
-  wrapper escapes it once; the prompt's layout is
-  `src/wrap/prompt/layout.rs`; smaller cleanups (DECISIONS, "Code
-  structure" and "Text from requests").
+  half of step 4 is done.
   - `sshure wrap -- CMD` draws the prompt over the running program. See
     `src/wrap/` and the decisions on the screen model (libghostty-vt),
     whole sequences, pausing, the prompt layout and key input.
@@ -113,7 +99,7 @@ Last updated: 2026-12-22 11:32 UTC
 
 ## Next actions
 
-1. Release 0.1.3 (owner).
+1. Release 0.1.4 (owner).
    `docs/RUNBOOK.md` has the release commands.
 2. Owner, deciding: the items under **Open** in each DECISIONS subject.
    The state and API survey's proposals are all built ("Code

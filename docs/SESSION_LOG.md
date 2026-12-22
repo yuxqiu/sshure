@@ -1698,3 +1698,8 @@
   `cargo clean -p sshure` pass. Flake check: see the end of this session's
   report.
 
+
+## 2026-12-22 11:46 UTC
+
+- 0.1.3 is released; version set to 0.1.4. The escape, units, centring
+  and layout-split work (split into three commits) goes into 0.1.4.
