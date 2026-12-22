@@ -1642,3 +1642,8 @@
   references (`Session::typed` takes `&[u8]`), casts are checked,
   `DrawnQuery` keeps being taken by `prompt::draw` with an `expect`.
   Tests pass twice; behaviour unchanged.
+
+## 2026-12-22 10:40 UTC
+
+- v0.1.2 is released at 63d50fe, without the resize fix; the version is
+  now 0.1.3 for it.

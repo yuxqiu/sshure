@@ -1,26 +1,19 @@
 # Handoff
 
-Last updated: 2026-12-22 10:15 UTC
+Last updated: 2026-12-22 10:40 UTC
 
 ## Current state
 
 - Steps 1 to 3 are implemented and pass their checks, and the package
   half of step 4 is done. v0.1.0 is released; master (ea6ee0a) is
   version 0.1.1, whose release is not published yet.
-- Version 0.1.2 is pushed (63d50fe), not released: a shell is left as
-  it is when the running wrapper its environment names is among its
-  parents, so a pty program started from the shell's startup (Lig,
-  `script`) no longer starts wrappers without end (DECISIONS, "Shell
-  startup", one wrapper in each line of processes); and a command line
-  padded with empty arguments shows them as a count ("Text from
-  requests").
-- Committed locally (3e5cda6): a resize during a prompt reaches the
+- v0.1.0, v0.1.1 and v0.1.2 (63d50fe) are released. Version 0.1.3 is
+  set, not released; since 0.1.2 a resize during a prompt reaches the
   program only after the last answer (DECISIONS, "The program pauses
-  while a prompt is up"). Before, Lig asked the terminal where its
+  while a prompt is up"): before, Lig asked the terminal where its
   cursor went, gave up after 200 ms while sshure held the question, and
-  the late answer showed as `;1R` in the shell.
-- Not committed: clippy's pedantic lints are on (`Cargo.toml`
-  `[lints.clippy]`; DECISIONS, "Lints"), with their findings fixed.
+  the late answer showed as `;1R` in the shell. Clippy's pedantic
+  lints are on (DECISIONS, "Lints").
   - `sshure wrap -- CMD` draws the prompt over the running program. See
     `src/wrap/` and the decisions on the screen model (libghostty-vt),
     whole sequences, pausing, the prompt layout and key input.
@@ -108,8 +101,7 @@ Last updated: 2026-12-22 10:15 UTC
 
 ## Next actions
 
-1. Commit the lint change; publish 0.1.1 as it is (ea6ee0a), then
-   release 0.1.2 with the resize fix in it (owner's choice).
+1. Release 0.1.3 (owner).
    `docs/RUNBOOK.md` has the release commands.
 2. Owner, deciding: the items under **Open** in each DECISIONS subject.
    The state and API survey's proposals are all built ("Code
