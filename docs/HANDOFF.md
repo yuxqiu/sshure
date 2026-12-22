@@ -109,7 +109,8 @@ Last updated: 2026-12-22 16:13 UTC
 
 ## Next actions
 
-1. Commit the re-registration with the thermos review fixes, then
+1. Commit the re-registration with the thermos review fixes (version
+   0.1.5), then
    release (owner). Release notes: terminals opened under 0.1.4 or
    earlier still lose prompts on the upgrade to this version; only those
    opened under it survive later restarts; with Home Manager, nushell

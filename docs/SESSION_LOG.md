@@ -1762,3 +1762,4 @@
   `config.nu` entry for homes without nushell (`mkIf` on its text); the
   `mkIf` now wraps the whole `home.file` entry. The flake check passes
   (exit 0, "all checks passed!").
+- Version set to 0.1.5 (`session-socket` removed, nushell support, re-registration).
