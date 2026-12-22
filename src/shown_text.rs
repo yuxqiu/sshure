@@ -70,9 +70,25 @@ fn quote(arg: &str) -> String {
     }
 }
 
-/// `argv` as one line, each argument quoted as by [`quote`].
+/// `argv` as one line, each argument quoted as by [`quote`], with the empty
+/// arguments it ends in counted instead: `zsh (4087 empty arguments)`. A
+/// process that rewrote its command line in place leaves the rest of the
+/// old one as null bytes, each read as an empty argument (OpenSSH 10.6p2
+/// `openbsd-compat/setproctitle.c` pads with `'\0'`; DECISIONS, "Text from
+/// requests"). The count is not quoted, and an argument with `(` is, so it
+/// cannot be taken for one.
 pub fn command_line(argv: &[String]) -> String {
-    argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")
+    let kept = argv
+        .iter()
+        .rposition(|arg| !arg.is_empty())
+        .map_or(0, |last| last + 1);
+    let mut words: Vec<String> = argv[..kept].iter().map(|arg| quote(arg)).collect();
+    match argv.len() - kept {
+        0 => {}
+        1 => words.push("(1 empty argument)".to_owned()),
+        empty => words.push(format!("({empty} empty arguments)")),
+    }
+    words.join(" ")
 }
 
 /// The part of a text that [`cut`] keeps in view.
@@ -144,6 +160,25 @@ mod tests {
         // Multi-byte characters are kept whole.
         let shortened = cut(&"é".repeat(30), 11, bytes, Kept::StartAndEnd);
         assert!(shortened.len() <= 11, "{shortened}");
+    }
+
+    #[test]
+    fn the_empty_arguments_a_command_line_ends_in_are_counted() {
+        let line =
+            |argv: &[&str]| command_line(&argv.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        let mut padded = vec!["/run/made-up/zsh"];
+        padded.extend([""; 4087]);
+        assert_eq!(line(&padded), "/run/made-up/zsh (4087 empty arguments)");
+        assert_eq!(line(&["bash", "-l", ""]), "bash -l (1 empty argument)");
+        // Empty arguments before the last one stay where they are.
+        assert_eq!(line(&["printf", "", "x"]), "printf '' x");
+        assert_eq!(line(&["", ""]), "(2 empty arguments)");
+        assert_eq!(line(&["ssh", "example.org"]), "ssh example.org");
+        // An argument that looks like the count is quoted.
+        assert_eq!(
+            line(&["echo", "(1 empty argument)"]),
+            "echo '(1 empty argument)'"
+        );
     }
 
     #[test]

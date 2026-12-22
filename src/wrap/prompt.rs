@@ -751,6 +751,48 @@ mod tests {
         assert!(shown.contains("…xxx"), "{shown}");
     }
 
+    /// A process above the caller whose command line is huge is cut to the
+    /// rows left once the caller is shown in full; one padded with empty
+    /// arguments (Lig's) takes one row for its count.
+    #[test]
+    fn a_huge_command_line_above_the_caller_never_crowds_it_out() {
+        let caller = "ssh-keygen -Y sign -n git -f /tmp/made-up-key -U /tmp/made-up-buffer";
+        let mut padded = vec!["/run/made-up/zsh".to_owned()];
+        padded.extend(vec![String::new(); 4087]);
+        let long = format!("sh -c {}", "x".repeat(20_000));
+        for above in [padded, argv(&long)] {
+            let chain = vec![argv("zsh"), above, argv("made-up-step"), argv(caller)];
+            let request = made_up_request("demo@laptop", chain).shown();
+            let shown = picture(&request, 24, 60);
+            // The chain's rows joined, so wrapped command lines read as one:
+            // rows wrap at spaces, which the join puts back.
+            let joined = shown
+                .replace('│', " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let shown_caller = joined
+                .split("└─ ")
+                .last()
+                .and_then(|rest| rest.split(" [y]").next())
+                .unwrap();
+            assert!(shown_caller.starts_with(caller), "{shown}");
+            assert!(!shown_caller.contains('…'), "{shown}");
+            assert!(joined.contains("made-up-step"), "{shown}");
+        }
+        // The padded command line counts its empty arguments in one row.
+        let mut padded = vec!["/run/made-up/zsh".to_owned()];
+        padded.extend(vec![String::new(); 4087]);
+        let chain = vec![argv("zsh"), padded, argv(caller)];
+        let shown = picture(&made_up_request("demo@laptop", chain).shown(), 24, 80);
+        assert!(
+            shown
+                .lines()
+                .any(|row| row.contains("/run/made-up/zsh (4087 empty arguments)")),
+            "{shown}"
+        );
+    }
+
     #[test]
     fn the_process_that_asked_gets_spare_rows_first() {
         // 12 rows: 7 around the chain (the fingerprint takes 2 at this

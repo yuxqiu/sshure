@@ -1039,7 +1039,7 @@ Decided: 2026-12-20; last changed: 2026-12-21.
 
 ## Text from requests: made safe once, cut and measured one way
 
-Decided: 2026-12-20; last changed: 2026-12-21.
+Decided: 2026-12-20; last changed: 2026-12-22.
 
 **What**
 - `ConfirmRequest::shown` returns a `ShownRequest`, the only kind the
@@ -1061,6 +1061,10 @@ Decided: 2026-12-20; last changed: 2026-12-21.
   (`shown_text::command_line`), preferring double quotes over `'\''`
   when an argument holds a single quote and nothing that double quotes
   expand, so `ssh host "git-receive-pack 'x'"` reads as typed.
+- The empty arguments a command line ends in are counted, not quoted
+  (`zsh (4087 empty arguments)`, also `(1 empty argument)`); empty
+  arguments before the last one stay `''`. The count is left unquoted,
+  and an argument holding `(` is quoted, so it cannot pass for one.
 - One rule cuts text: `shown_text::cut` with `Kept::Start`, `End` or
   `StartAndEnd`, marking the cut with "…" and giving nothing for a width
   of 0; the prompt's `fit` applies it to its columns, and the askpass
@@ -1085,14 +1089,41 @@ Decided: 2026-12-20; last changed: 2026-12-21.
   past the box and the frame's arithmetic underflow, a panic that ended
   the wrapped shell. Counting U+FE0F as zero let a row of such pairs push
   its end (a command line's host) off the screen.
+- A process that rewrites its command line in place leaves the rest of
+  the old one as null bytes, and `/proc/<pid>/cmdline` separates
+  arguments with null bytes (proc_pid_cmdline(5), man-pages 6.20), so
+  each reads as an empty argument. Lig pads its command line by 4096
+  bytes and mirrors the program it runs in it (Lig commit fca2eb7
+  `src/mirror.rs`): a prompt from a terminal inside Lig showed about 50
+  rows of `''` above the caller. `sshd-session` pads its title the same
+  way (OpenSSH 10.6p2 `openbsd-compat/setproctitle.c`, `SPT_PADCHAR`
+  `'\0'`).
 
 **Evidence**
+- `the_empty_arguments_a_command_line_ends_in_are_counted`;
+  `a_huge_command_line_above_the_caller_never_crowds_it_out` (the caller
+  is shown in full, uncut, under a 20 000-character entry, and a padded
+  one takes one row for its count; fails when spare rows go to the
+  first entry, or when the caller gets fewer rows than it needs).
 - `controls_separators_and_direction_overrides_are_shown_as_question_marks`;
   `invisible_characters_are_shown_as_question_marks_but_emoji_keep_theirs`;
   `no_field_of_a_shown_request_can_add_a_line_to_the_message`;
   `a_request_is_read_as_shown_text`; `a_cut_text_stays_within_its_width`;
   `a_long_text_keeps_its_start_and_its_end`;
   `arguments_are_quoted_the_readable_way`.
+
+**Rejected**
+- Dropping the empty arguments a command line ends in, as zellij does
+  (Lig `src/mirror.rs` says so): what a process shows would change
+  without a sign.
+- Naming the program (`/proc/<pid>/exe`), which a process cannot
+  rewrite (the mirrored Lig line reads `zsh`), beside its command line
+  when the two names differ: they also differ for multi-call programs
+  (`sort` runs `coreutils`), Nix wrappers (`firefox` runs
+  `.firefox-wrapped`) and interpreters (`python3` runs `python3.12`), so
+  many prompts would gain a line. Showing it only after a padded command
+  line, or under every entry, was also considered. Owner's choice
+  (2026-12-22): the command line alone.
 
 **Open**
 - A terminal that draws an emoji pair one column wide moves that row's

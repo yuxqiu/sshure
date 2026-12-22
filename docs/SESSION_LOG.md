@@ -1589,3 +1589,26 @@
     the test failed (shown by running it so).
 - A pre-existing test, `one_agent_at_a_time_holds_the_lock`, failed once
   in four full runs; noted under Open points in HANDOFF.
+
+## 2026-12-22 05:57 UTC
+
+- A prompt from a terminal inside Lig showed about 50 rows of `''` in
+  "Asked by": Lig rewrites its command line to mirror the program it
+  runs and pads it with null bytes, which read as empty arguments. The
+  empty arguments a command line ends in are now shown as a count
+  (`(4087 empty arguments)`), in the prompt and the askpass window.
+- The layout already gave the caller first claim on rows; a new test
+  pins it with a padded and a 20 000-character entry above the caller.
+- Not done (owner's choice): naming each process's program from
+  `/proc/<pid>/exe`; a name-mismatch rule fires for multi-call
+  programs, Nix wrappers and interpreters.
+
+## 2026-12-22 06:08 UTC
+
+- Third thermos round, on the empty-argument count: no correctness
+  bugs. Fixed: the prompt test now checks the caller is shown whole and
+  uncut (a mutation that cut it passed before); citations for the null
+  padding (proc_pid_cmdline(5), OpenSSH 10.6p2
+  `openbsd-compat/setproctitle.c`); wording in DECISIONS, HANDOFF and
+  this log that described one person's setup is now stated generally;
+  made-up paths in tests.
