@@ -360,7 +360,7 @@ fn confirm(
 ) -> anyhow::Result<Awaited<Verdict>> {
     let (named, action) = described(asked, || request_identities(backend))?;
     let outcome = action
-        .and_then(|action| ask(caller, askpass, action))
+        .and_then(|action| ask(caller, askpass, &action))
         .unwrap_or_else(|reason| Awaited::Answer(Verdict::Refuse(reason)));
     // Every refusal names what it was for.
     Ok(match outcome {
@@ -431,7 +431,7 @@ fn request_identities(backend: &mut UnixStream) -> anyhow::Result<Vec<u8>> {
 fn ask(
     caller: &Caller,
     askpass: Option<&OsStr>,
-    action: Action<KeyIdentity>,
+    action: &Action<KeyIdentity>,
 ) -> Result<Awaited<Verdict>, String> {
     let ancestry =
         proc::ancestry(caller.pid).map_err(|e| format!("reading the caller's ancestry: {e}"))?;
@@ -522,8 +522,7 @@ mod tests {
     fn a_listed_key_is_asked_about_with_its_comment() {
         let blob = ed25519_blob();
         let listed = identities_answer(&[(&blob, "demo@laptop")]);
-        let (_, Ok(Action::Sign(key))) =
-            described(Action::Sign(blob.clone()), || Ok(listed)).unwrap()
+        let (_, Ok(Action::Sign(key))) = described(Action::Sign(blob), || Ok(listed)).unwrap()
         else {
             panic!("not asked about");
         };

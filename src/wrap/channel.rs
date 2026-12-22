@@ -15,9 +15,9 @@ use crate::terminal_protocol::{self, FromAgent, Verdict, answer, read_request};
 /// nothing to the terminal, which shows the program. A channel that cannot
 /// be read ends the wrapper (`Event::Ended`): no request could reach it
 /// after.
-pub(super) fn receive_requests(channel: UnixStream, events: mpsc::Sender<Event>) {
+pub(super) fn receive_requests(channel: &UnixStream, events: &mpsc::Sender<Event>) {
     for id in 0.. {
-        let mut stream = match terminal_protocol::receive_request_stream(&channel) {
+        let mut stream = match terminal_protocol::receive_request_stream(channel) {
             Ok(FromAgent::Request(stream)) => stream,
             // The agent refuses it and logs why.
             Ok(FromAgent::Lost) => continue,

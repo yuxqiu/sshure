@@ -128,8 +128,7 @@ fn message(request: &ShownRequest) -> String {
     let action = &request.action;
     let about = action
         .subject()
-        .map(|subject| format!("\n{}", subject.one_line()))
-        .unwrap_or_default();
+        .map_or_else(String::new, |subject| format!("\n{}", subject.one_line()));
     let message = format!(
         "{}{about}\n{CHAIN_LABEL}: {}",
         action.question(),
@@ -228,7 +227,7 @@ mod tests {
     fn request(comment: &str, caller: &[&str]) -> ShownRequest {
         made_up_request(
             comment,
-            vec![caller.iter().map(|arg| arg.to_string()).collect()],
+            vec![caller.iter().map(ToString::to_string).collect()],
         )
         .shown()
     }

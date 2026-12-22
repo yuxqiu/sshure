@@ -219,13 +219,10 @@ pub fn receive_request_stream(channel: &UnixStream) -> std::io::Result<FromAgent
     }
     // The agent sends one descriptor per byte; with fewer, the kernel
     // dropped it, and with CTRUNC it may also have dropped part of it.
-    let stream = control
-        .drain()
-        .filter_map(|message| match message {
-            RecvAncillaryMessage::ScmRights(mut fds) => fds.next(),
-            _ => None,
-        })
-        .next();
+    let stream = control.drain().find_map(|message| match message {
+        RecvAncillaryMessage::ScmRights(mut fds) => fds.next(),
+        _ => None,
+    });
     Ok(match stream {
         Some(stream) if !received.flags.contains(ReturnFlags::CTRUNC) => {
             FromAgent::Request(UnixStream::from(stream))

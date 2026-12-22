@@ -1,6 +1,8 @@
 //! The confirmation prompt: what it says, how it is laid out for a screen
 //! size, and how it is drawn. No I/O here.
 
+use std::fmt::Write as _;
+
 use super::keys::{ALLOW_KEY, PROMPT_INPUT, REFUSE_KEY};
 use super::replies::DrawnQuery;
 use super::screen::PromptScreen;
@@ -551,6 +553,10 @@ fn frame(content: Vec<Row>, widest: usize, roomy: bool) -> Vec<Vec<Span>> {
 /// input form a prompt reads (`PROMPT_INPUT`). Then the cursor is hidden,
 /// each line placed with an absolute cursor move, and attributes reset
 /// after. Last comes `query`, whose reply lets keys answer.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the query is taken, so that each drawing sends the one `DueReplies::prompt_drawn` counted"
+)]
 pub fn draw(screen: PromptScreen, lines: &[PromptLine], query: DrawnQuery) -> Vec<u8> {
     let mut out = format!("{}{PROMPT_INPUT}\x1b[0m\x1b[?25l", screen.drawing_state());
     for line in lines {
@@ -560,9 +566,9 @@ pub fn draw(screen: PromptScreen, lines: &[PromptLine], query: DrawnQuery) -> Ve
         // off the screen. libghostty-vt 1.1.0 ignores line attributes
         // (`stream.zig` takes only `ESC # 8`), so the repaint cannot give a
         // program's double-width rows back.
-        out.push_str(&format!("\x1b[{};{}H\x1b#5", line.row + 1, line.col + 1));
+        write!(out, "\x1b[{};{}H\x1b#5", line.row + 1, line.col + 1).expect("writing to a String");
         for s in &line.spans {
-            out.push_str(&format!("\x1b[{}m{}", s.style.sgr(), s.text));
+            write!(out, "\x1b[{}m{}", s.style.sgr(), s.text).expect("writing to a String");
         }
         out.push_str("\x1b[0m");
     }

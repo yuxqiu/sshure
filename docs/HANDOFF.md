@@ -1,6 +1,6 @@
 # Handoff
 
-Last updated: 2026-12-22 07:27 UTC
+Last updated: 2026-12-22 10:15 UTC
 
 ## Current state
 
@@ -14,11 +14,13 @@ Last updated: 2026-12-22 07:27 UTC
   startup", one wrapper in each line of processes); and a command line
   padded with empty arguments shows them as a count ("Text from
   requests").
-- Not committed: a resize during a prompt reaches the program only
-  after the last answer (DECISIONS, "The program pauses while a prompt
-  is up"). Before, Lig asked the terminal where its cursor went, gave up
-  after 200 ms while sshure held the question, and the late answer
-  showed as `;1R` in the shell.
+- Committed locally (3e5cda6): a resize during a prompt reaches the
+  program only after the last answer (DECISIONS, "The program pauses
+  while a prompt is up"). Before, Lig asked the terminal where its
+  cursor went, gave up after 200 ms while sshure held the question, and
+  the late answer showed as `;1R` in the shell.
+- Not committed: clippy's pedantic lints are on (`Cargo.toml`
+  `[lints.clippy]`; DECISIONS, "Lints"), with their findings fixed.
   - `sshure wrap -- CMD` draws the prompt over the running program. See
     `src/wrap/` and the decisions on the screen model (libghostty-vt),
     whole sequences, pausing, the prompt layout and key input.
@@ -106,7 +108,7 @@ Last updated: 2026-12-22 07:27 UTC
 
 ## Next actions
 
-1. Commit the deferred resize; publish 0.1.1 as it is (ea6ee0a), then
+1. Commit the lint change; publish 0.1.1 as it is (ea6ee0a), then
    release 0.1.2 with the resize fix in it (owner's choice).
    `docs/RUNBOOK.md` has the release commands.
 2. Owner, deciding: the items under **Open** in each DECISIONS subject.

@@ -60,7 +60,7 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Wrap { command } => wrap::run(command),
+        Command::Wrap { command } => wrap::run(&command),
         Command::Agent {
             backend,
             backend_socket,

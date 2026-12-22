@@ -178,7 +178,7 @@ impl<C> Session<C> {
     }
 
     /// Bytes read from the outer terminal (typed or pasted).
-    pub fn typed(&mut self, keys: Vec<u8>) -> Vec<Effect<C>> {
+    pub fn typed(&mut self, keys: &[u8]) -> Vec<Effect<C>> {
         let Some(prompting) = self.take_prompting() else {
             let program_brackets_pastes = self
                 .model
@@ -186,14 +186,14 @@ impl<C> Session<C> {
                 .expect("libghostty-vt reports its modes");
             let bytes = self
                 .input
-                .take_passing(&mut self.replies, &keys, program_brackets_pastes);
+                .take_passing(&mut self.replies, keys, program_brackets_pastes);
             return if bytes.is_empty() {
                 Vec::new()
             } else {
                 vec![Effect::ToProgram(bytes)]
             };
         };
-        let answer = self.input.take_under_prompt(&mut self.replies, &keys);
+        let answer = self.input.take_under_prompt(&mut self.replies, keys);
         // On a screen too small for the prompt, the notice in its place can
         // only refuse: the request was never shown. Every resize lays it
         // out again, so the layout at the current size is what is on screen.
@@ -392,7 +392,7 @@ mod tests {
             matches!(query.as_slice(), [Effect::ToTerminal(_)]),
             "{query:?}"
         );
-        assert_eq!(s.typed(replies.to_vec()), []);
+        assert_eq!(s.typed(replies), []);
         s
     }
 
@@ -404,12 +404,9 @@ mod tests {
         // A program's own query gets its reply, split or whole, and an Esc
         // key reaches it at once.
         let (part, rest) = START_REPLIES.split_at(5);
-        assert_eq!(s.typed(part.to_vec()), [Effect::ToProgram(part.to_vec())]);
-        assert_eq!(s.typed(rest.to_vec()), [Effect::ToProgram(rest.to_vec())]);
-        assert_eq!(
-            s.typed(b"\x1b".to_vec()),
-            [Effect::ToProgram(b"\x1b".to_vec())]
-        );
+        assert_eq!(s.typed(part), [Effect::ToProgram(part.to_vec())]);
+        assert_eq!(s.typed(rest), [Effect::ToProgram(rest.to_vec())]);
+        assert_eq!(s.typed(b"\x1b"), [Effect::ToProgram(b"\x1b".to_vec())]);
     }
 
     /// A session whose terminal has an alternate screen.
@@ -444,7 +441,7 @@ mod tests {
     /// The terminal replies to the query sent after the prompt it was last
     /// drawn: keys answer from here on.
     fn seen(s: &mut Session) {
-        assert_eq!(s.typed(DRAWN_REPLY.to_vec()), []);
+        assert_eq!(s.typed(DRAWN_REPLY), []);
     }
 
     /// A terminal fed everything the session sends to the outer terminal.
@@ -487,7 +484,7 @@ mod tests {
         term.apply(&s.resize(made_up_size(24, 80)));
         seen(&mut s);
         seen(&mut s);
-        term.apply(&s.typed(b"y".to_vec()));
+        term.apply(&s.typed(b"y"));
         assert_eq!(term.state(), before);
         assert!(term.contents().starts_with("earlier 1\nearlier 2\n$"));
     }
@@ -512,7 +509,7 @@ mod tests {
             // The prompt stands on a blank screen either way.
             assert!(!term.contents().contains("earlier"), "{replies:?}");
             seen(&mut s);
-            term.apply(&s.typed(b"y".to_vec()));
+            term.apply(&s.typed(b"y"));
             assert!(!term.contents().contains("[y] Allow"));
             assert_eq!(
                 term.contents().starts_with("earlier\n$"),
@@ -532,7 +529,7 @@ mod tests {
         assert!(term.contents().contains("[y] Allow"));
         assert!(!term.contents().contains("program text"));
         seen(&mut s);
-        term.apply(&s.typed(b"y".to_vec()));
+        term.apply(&s.typed(b"y"));
         assert_eq!(term.state(), before);
     }
 
@@ -553,7 +550,7 @@ mod tests {
             assert!(term.contents().contains("[y] Allow"));
             assert!(!term.contents().contains("framing"), "{program:?}");
             seen(&mut s);
-            term.apply(&s.typed(b"y".to_vec()));
+            term.apply(&s.typed(b"y"));
             assert_eq!(term.state(), before, "{program:?}");
         }
     }
@@ -565,10 +562,7 @@ mod tests {
             s.program_output(b"hi".to_vec()),
             [Effect::ToTerminal(b"hi".to_vec()), Effect::ResumeOutput]
         );
-        assert_eq!(
-            s.typed(b"ls\r".to_vec()),
-            [Effect::ToProgram(b"ls\r".to_vec())]
-        );
+        assert_eq!(s.typed(b"ls\r"), [Effect::ToProgram(b"ls\r".to_vec())]);
     }
 
     #[test]
@@ -585,7 +579,7 @@ mod tests {
 
         term.apply(&s.request(1, demo_request("demo-key"), 1));
         seen(&mut s);
-        term.apply(&s.typed(b"y".to_vec()));
+        term.apply(&s.typed(b"y"));
         assert_eq!(term.state(), before);
 
         // The region still scrolls as the program set it.
@@ -637,8 +631,8 @@ mod tests {
         }
         assert!(term.0.mode(Mode::BRACKETED_PASTE).unwrap());
 
-        assert_eq!(s.typed(b"\x1b[200~y\x1b[201~".to_vec()), []);
-        let answer = s.typed(b"y".to_vec());
+        assert_eq!(s.typed(b"\x1b[200~y\x1b[201~"), []);
+        let answer = s.typed(b"y");
         assert!(answer.contains(&Effect::Reply(1, Verdict::Allow)));
         term.apply(&answer);
         assert_eq!(term.state(), before);
@@ -657,7 +651,7 @@ mod tests {
         term.0.vt_write(&prompt);
         seen(&mut s);
         assert!(!term.0.mode(Mode::SYNC_OUTPUT).unwrap());
-        term.apply(&s.typed(b"y".to_vec()));
+        term.apply(&s.typed(b"y"));
         assert!(term.0.mode(Mode::SYNC_OUTPUT).unwrap());
     }
 
@@ -703,13 +697,13 @@ mod tests {
         seen(&mut s);
         assert!(term.contents().contains("[y] Allow"));
 
-        assert_eq!(s.typed(b"q".to_vec()), []);
-        let answer = s.typed(b"y".to_vec());
+        assert_eq!(s.typed(b"q"), []);
+        let answer = s.typed(b"y");
         assert!(answer.contains(&Effect::Reply(1, Verdict::Allow)));
         term.apply(&answer);
         assert_eq!(term.contents(), before);
         assert_eq!(term.cursor(), (4, 13));
-        assert_eq!(s.typed(b"y".to_vec()), [Effect::ToProgram(b"y".to_vec())]);
+        assert_eq!(s.typed(b"y"), [Effect::ToProgram(b"y".to_vec())]);
     }
 
     #[test]
@@ -719,7 +713,7 @@ mod tests {
         term.apply(&s.request(1, demo_request("m"), 1));
         seen(&mut s);
         assert_eq!(s.program_output(b"later".to_vec()), []);
-        let effects = s.typed(b"n".to_vec());
+        let effects = s.typed(b"n");
         assert!(refusal(&effects, 1).is_some());
         assert_eq!(effects.last(), Some(&Effect::ResumeOutput));
         term.apply(&effects);
@@ -735,16 +729,13 @@ mod tests {
         term.apply(&s.request(2, demo_request("second"), 2));
         seen(&mut s);
         assert!(term.contents().contains("first"));
-        let effects = s.typed(b"y".to_vec());
+        let effects = s.typed(b"y");
         term.apply(&effects);
         seen(&mut s);
         assert!(effects.contains(&Effect::Reply(1, Verdict::Allow)));
         assert!(term.contents().contains("second"));
         assert!(!term.contents().contains("first"));
-        assert_eq!(
-            refusal(&s.typed(b"n".to_vec()), 2),
-            Some("refused at the prompt")
-        );
+        assert_eq!(refusal(&s.typed(b"n"), 2), Some("refused at the prompt"));
     }
 
     #[test]
@@ -754,20 +745,17 @@ mod tests {
         s.request(2, demo_request("second"), 2);
         seen(&mut s);
         // A resize redraws the prompt in the middle of a paste.
-        assert_eq!(s.typed(b"\x1b[200~pasted".to_vec()), []);
+        assert_eq!(s.typed(b"\x1b[200~pasted"), []);
         s.resize(made_up_size(30, 90));
         seen(&mut s);
-        assert_eq!(s.typed(b"y\x1b[201~".to_vec()), []);
+        assert_eq!(s.typed(b"y\x1b[201~"), []);
         // The first client goes away in the middle of another paste; the
         // next prompt appears while it goes on.
-        assert_eq!(s.typed(b"\x1b[200~pasted".to_vec()), []);
+        assert_eq!(s.typed(b"\x1b[200~pasted"), []);
         s.client_gone(1);
         seen(&mut s);
-        assert_eq!(s.typed(b"y\x1b[201~".to_vec()), []);
-        assert_eq!(
-            refusal(&s.typed(b"n".to_vec()), 2),
-            Some("refused at the prompt")
-        );
+        assert_eq!(s.typed(b"y\x1b[201~"), []);
+        assert_eq!(refusal(&s.typed(b"n"), 2), Some("refused at the prompt"));
     }
 
     #[test]
@@ -777,16 +765,13 @@ mod tests {
         // goes to it.
         s.program_output(b"\x1b[?2004h".to_vec());
         assert_eq!(
-            s.typed(b"\x1b[200~pasted".to_vec()),
+            s.typed(b"\x1b[200~pasted"),
             [Effect::ToProgram(b"\x1b[200~pasted".to_vec())]
         );
         s.request(1, demo_request("demo@laptop"), 1);
         seen(&mut s);
-        assert_eq!(s.typed(b"y\x1b[201~".to_vec()), []);
-        assert_eq!(
-            refusal(&s.typed(b"n".to_vec()), 1),
-            Some("refused at the prompt")
-        );
+        assert_eq!(s.typed(b"y\x1b[201~"), []);
+        assert_eq!(refusal(&s.typed(b"n"), 1), Some("refused at the prompt"));
     }
 
     /// The bytes `effects` send to the program.
@@ -805,15 +790,12 @@ mod tests {
     fn the_rest_of_a_paste_dropped_by_a_prompt_never_reaches_the_program() {
         let mut s = session(24, 80);
         s.request(1, demo_request("demo@laptop"), 1);
-        assert_eq!(s.typed(b"\x1b[200~echo a\r".to_vec()), []);
+        assert_eq!(s.typed(b"\x1b[200~echo a\r"), []);
         // The prompt goes away unanswered while the paste goes on.
         s.client_gone(1);
-        assert_eq!(s.typed(b"rm x\r".to_vec()), []);
-        assert_eq!(s.typed(b"\x1b[201~".to_vec()), []);
-        assert_eq!(
-            s.typed(b"ls\r".to_vec()),
-            [Effect::ToProgram(b"ls\r".to_vec())]
-        );
+        assert_eq!(s.typed(b"rm x\r"), []);
+        assert_eq!(s.typed(b"\x1b[201~"), []);
+        assert_eq!(s.typed(b"ls\r"), [Effect::ToProgram(b"ls\r".to_vec())]);
     }
 
     #[test]
@@ -822,16 +804,13 @@ mod tests {
         // The program turned bracketed paste on; the start of the paste
         // goes to it, and the prompt drops the rest.
         s.program_output(b"\x1b[?2004h".to_vec());
-        s.typed(b"\x1b[200~echo a\r".to_vec());
+        s.typed(b"\x1b[200~echo a\r");
         let shown = s.request(1, demo_request("demo@laptop"), 1);
         assert_eq!(program_bytes(&shown), b"\x1b[201~");
-        assert_eq!(s.typed(b"rm x\r".to_vec()), []);
+        assert_eq!(s.typed(b"rm x\r"), []);
         s.client_gone(1);
-        assert_eq!(s.typed(b"rm y\r\x1b[201~".to_vec()), []);
-        assert_eq!(
-            s.typed(b"ls\r".to_vec()),
-            [Effect::ToProgram(b"ls\r".to_vec())]
-        );
+        assert_eq!(s.typed(b"rm y\r\x1b[201~"), []);
+        assert_eq!(s.typed(b"ls\r"), [Effect::ToProgram(b"ls\r".to_vec())]);
     }
 
     #[test]
@@ -842,14 +821,11 @@ mod tests {
         assert!(term.contents().starts_with("sshure: a request is waiting"));
         seen(&mut s);
         // `y` cannot allow what is not shown, and goes nowhere.
-        assert_eq!(s.typed(b"y".to_vec()), []);
+        assert_eq!(s.typed(b"y"), []);
         term.apply(&s.resize(made_up_size(24, 80)));
         assert!(term.contents().contains("[y] Allow"));
         seen(&mut s);
-        assert!(
-            s.typed(b"y".to_vec())
-                .contains(&Effect::Reply(7, Verdict::Allow))
-        );
+        assert!(s.typed(b"y").contains(&Effect::Reply(7, Verdict::Allow)));
     }
 
     #[test]
@@ -857,7 +833,7 @@ mod tests {
         let mut s = session(3, 80);
         s.request(7, demo_request("m"), 7);
         seen(&mut s);
-        let effects = s.typed(b"n".to_vec());
+        let effects = s.typed(b"n");
         assert_eq!(refusal(&effects, 7), Some("refused at the prompt"));
     }
 
@@ -887,12 +863,9 @@ mod tests {
         seen(&mut s);
         seen(&mut s);
         // The next prompt keeps the program paused, and the size waits.
-        assert_eq!(program_sizes(&s.typed(b"y".to_vec())), []);
+        assert_eq!(program_sizes(&s.typed(b"y")), []);
         seen(&mut s);
-        assert_eq!(
-            program_sizes(&s.typed(b"n".to_vec())),
-            [made_up_size(28, 100)]
-        );
+        assert_eq!(program_sizes(&s.typed(b"n")), [made_up_size(28, 100)]);
     }
 
     #[test]
@@ -965,12 +938,9 @@ mod tests {
         // a `y` the terminal sends before its reply to that drawing was
         // typed at the first prompt, and goes nowhere.
         s.client_gone(1);
-        assert_eq!(s.typed(b"y".to_vec()), []);
+        assert_eq!(s.typed(b"y"), []);
         seen(&mut s);
-        assert!(
-            s.typed(b"y".to_vec())
-                .contains(&Effect::Reply(2, Verdict::Allow))
-        );
+        assert!(s.typed(b"y").contains(&Effect::Reply(2, Verdict::Allow)));
     }
 
     #[test]
@@ -981,8 +951,8 @@ mod tests {
         s.request(2, demo_request("second"), 2);
         seen(&mut s);
         assert_eq!(s.client_gone(2), []);
-        term.apply(&s.typed(b"y".to_vec()));
+        term.apply(&s.typed(b"y"));
         assert!(!term.contents().contains("second"));
-        assert_eq!(s.typed(b"y".to_vec()), [Effect::ToProgram(b"y".to_vec())]);
+        assert_eq!(s.typed(b"y"), [Effect::ToProgram(b"y".to_vec())]);
     }
 }

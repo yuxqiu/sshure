@@ -118,7 +118,7 @@ fn start_after_text(dir: &Path, before: &str, program: &str) -> WrapTest {
 }
 
 /// Asks with `demo_request`, answers `y`, and waits for the prompt to go.
-fn ask_and_allow(wrapped: &mut WrapTest) {
+fn ask_and_allow(wrapped: &WrapTest) {
     let reply = request(wrapped, demo_request("demo-key"));
     wrapped.wait_for_screen("the prompt", Screen::prompt_is_up);
     wrapped.type_keys(b"y");
@@ -144,7 +144,7 @@ fn text_on_screen_before_the_wrapper_starts_stays_through_a_prompt() {
         assert_eq!(wrapped.contents(), contents);
         let before = wrapped.state();
 
-        ask_and_allow(&mut wrapped);
+        ask_and_allow(&wrapped);
         wrapped.wait_for_screen("the screen to be restored", |s| s.state() == before);
 
         wrapped.type_keys(b"\r");
@@ -318,7 +318,7 @@ fn a_request_whose_thread_cannot_start_is_refused_and_the_next_is_asked() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let mut wrapped = less_scrolled(dir.path());
+    let wrapped = less_scrolled(dir.path());
     let pid = Pid::from_raw(wrapped.child.process_id().unwrap().try_into().unwrap()).unwrap();
     // A limit of one process for the user, who has more already (this
     // test and the wrapper), so the wrapper cannot start a thread
@@ -346,9 +346,10 @@ fn a_request_whose_thread_cannot_start_is_refused_and_the_next_is_asked() {
 /// Runs `less` on a numbered file, scrolled so that a `y` reaching it (one
 /// line back) would change the screen.
 fn less_scrolled(dir: &Path) -> WrapTest {
-    let lines: String = (1..=200).map(|n| format!("line {n}\n")).collect();
+    let lines: Vec<String> = (1..=200).map(|n| format!("line {n}\n")).collect();
+    let lines = lines.concat();
     std::fs::write(dir.join("numbers.txt"), lines).unwrap();
-    let mut wrapped = start(dir, &["less", "numbers.txt"]);
+    let wrapped = start(dir, &["less", "numbers.txt"]);
     wrapped.wait_for_screen("less to show the file", |s| {
         s.alternate_screen() && s.contents().starts_with("line 1\n")
     });

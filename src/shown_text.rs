@@ -92,6 +92,7 @@ pub fn command_line(argv: &[String]) -> String {
 }
 
 /// The part of a text that [`cut`] keeps in view.
+#[derive(Clone, Copy)]
 pub enum Kept {
     Start,
     End,
@@ -165,9 +166,9 @@ mod tests {
     #[test]
     fn the_empty_arguments_a_command_line_ends_in_are_counted() {
         let line =
-            |argv: &[&str]| command_line(&argv.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+            |argv: &[&str]| command_line(&argv.iter().map(ToString::to_string).collect::<Vec<_>>());
         let mut padded = vec!["/run/made-up/zsh"];
-        padded.extend([""; 4087]);
+        padded.extend(std::iter::repeat_n("", 4087));
         assert_eq!(line(&padded), "/run/made-up/zsh (4087 empty arguments)");
         assert_eq!(line(&["bash", "-l", ""]), "bash -l (1 empty argument)");
         // Empty arguments before the last one stay where they are.

@@ -291,6 +291,7 @@ impl SpareDescriptor {
 }
 
 /// When serving a socket's clients stops.
+#[derive(Clone, Copy)]
 pub(super) enum Until<'a> {
     /// Never: only a failure the agent cannot get past (`accept`) ends it.
     Never,

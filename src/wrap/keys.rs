@@ -256,10 +256,9 @@ impl Routes {
     /// beginning here goes to the program only when the read does.
     fn sequence_route(self, carried: Option<Carried>) -> HeldRoute {
         match (carried, self) {
-            (_, Routes::Nowhere) => HeldRoute::Nowhere,
+            (_, Routes::Nowhere) | (None, Routes::HeldOnly) => HeldRoute::Nowhere,
             (Some(carried), _) => carried.route,
             (None, Routes::ToProgram) => HeldRoute::Program,
-            (None, Routes::HeldOnly) => HeldRoute::Nowhere,
         }
     }
 
@@ -632,7 +631,7 @@ pub(super) mod tests {
             b"\x1b[?1049;1$y".to_vec()
         );
         assert_eq!(input.take_passing(DRAWN_REPLY, false), DRAWN_REPLY.to_vec());
-        assert!(input.prompt_shown().alternate_screen == AlternateScreen::Free);
+        assert_eq!(input.prompt_shown().alternate_screen, AlternateScreen::Free);
         // In the start replies' own read too.
         let own_report = b"\x1b[?1049;1$y";
         assert_eq!(

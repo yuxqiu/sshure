@@ -112,11 +112,11 @@ pub(crate) enum WrapDecision {
 /// A login shell starts again as one, so its login startup runs once,
 /// inside the wrapper: one a login program named (`Login::ByName`) is
 /// given `-l`, since its name is not kept.
-pub(crate) fn wrap_command(shell: ShellProcess, session: SessionWrapping) -> WrapDecision {
+pub(crate) fn wrap_command(shell: &ShellProcess, session: SessionWrapping) -> WrapDecision {
     let SessionWrapping::Allowed { running_wrapper } = session else {
         return WrapDecision::Leave;
     };
-    let Some(command) = restart_command(&shell) else {
+    let Some(command) = restart_command(shell) else {
         return WrapDecision::Leave;
     };
     let Some(wrapper) = running_wrapper else {
@@ -274,7 +274,7 @@ fn wrap_line(
         return Ok(None);
     };
     let session = session_wrapping(session_socket);
-    let shell = match wrap_command(shell_process(pid)?, session) {
+    let shell = match wrap_command(&shell_process(pid)?, session) {
         WrapDecision::Leave => return Ok(None),
         WrapDecision::CannotTell { wrapper } => anyhow::bail!(
             "cannot tell whether sshure wrap (process {wrapper}) started this shell: \
@@ -356,16 +356,16 @@ mod tests {
 
     /// The command `wrap_command` restarts `shell` with in `session`, or
     /// `None` when it leaves it.
-    fn wrapped(shell: ShellProcess, session: SessionWrapping) -> Option<Vec<OsString>> {
+    fn wrapped(shell: &ShellProcess, session: SessionWrapping) -> Option<Vec<OsString>> {
         match wrap_command(shell, session) {
             WrapDecision::Restart(command) => Some(command),
             WrapDecision::Leave => None,
-            cannot_tell => panic!("{cannot_tell:?}"),
+            cannot_tell @ WrapDecision::CannotTell { .. } => panic!("{cannot_tell:?}"),
         }
     }
 
-    fn words(words: &[&str]) -> Option<Vec<OsString>> {
-        Some(words.iter().map(OsString::from).collect())
+    fn words(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
     }
 
     #[test]
@@ -382,8 +382,8 @@ mod tests {
             let mut expected = vec!["/made/up/bash"];
             expected.extend_from_slice(args);
             assert_eq!(
-                wrapped(shell(pts, args, Some("/made/up/bash")), ALLOWED),
-                words(&expected)
+                wrapped(&shell(pts, args, Some("/made/up/bash")), ALLOWED),
+                Some(words(&expected))
             );
         }
     }
@@ -399,16 +399,16 @@ mod tests {
             ..shell(Some(34823), &["-i"], Some("/b"))
         };
         // zsh ← sshure wrap ← terminal.
-        assert_eq!(wrapped(under(&[400, WRAPPER, 1]), session), None);
+        assert_eq!(wrapped(&under(&[400, WRAPPER, 1]), session), None);
         // zsh ← Lig ← zsh ← sshure wrap ← terminal: Lig gives the inner
         // zsh a pty of its own.
-        assert_eq!(wrapped(under(&[402, 401, 400, WRAPPER, 1]), session), None);
+        assert_eq!(wrapped(&under(&[402, 401, 400, WRAPPER, 1]), session), None);
         // The program `sshure wrap` runs unwrapped took its place.
-        assert_eq!(wrapped(under(&[WRAPPER, 1]), session), None);
+        assert_eq!(wrapped(&under(&[WRAPPER, 1]), session), None);
         // A tmux pane: its server left the wrapper's process tree.
         assert_eq!(
-            wrapped(under(&[402, 401, 1]), session),
-            words(&["/b", "-i"])
+            wrapped(&under(&[402, 401, 1]), session),
+            Some(words(&["/b", "-i"]))
         );
     }
 
@@ -423,7 +423,7 @@ mod tests {
             ..shell(Some(34823), args, Some("/b"))
         };
         assert_eq!(
-            wrap_command(hidden_above(&["-i"]), session),
+            wrap_command(&hidden_above(&["-i"]), session),
             WrapDecision::CannotTell { wrapper: 100 }
         );
         // The wrapper found below the parents left out.
@@ -431,20 +431,20 @@ mod tests {
             ancestry: ancestry(&[402, 100], WalkEnd::Unread),
             ..hidden_above(&["-i"])
         };
-        assert_eq!(wrapped(under_the_wrapper, session), None);
+        assert_eq!(wrapped(&under_the_wrapper, session), None);
         // A shell left as it is for another reason needs no reason given.
-        assert_eq!(wrapped(hidden_above(&["-c", "true"]), session), None);
+        assert_eq!(wrapped(&hidden_above(&["-c", "true"]), session), None);
         // With no wrapper running, none can be hidden.
         assert_eq!(
-            wrapped(hidden_above(&["-i"]), ALLOWED),
-            words(&["/b", "-i"])
+            wrapped(&hidden_above(&["-i"]), ALLOWED),
+            Some(words(&["/b", "-i"]))
         );
     }
 
     #[test]
     fn a_shell_is_left_alone_on_no_terminal_with_a_command_or_a_gone_program() {
         let pts = Some(34823);
-        let left = |shell: ShellProcess, session| wrapped(shell, session).is_none();
+        let left = |shell: ShellProcess, session| wrapped(&shell, session).is_none();
         assert!(left(shell(None, &["-i"], Some("/b")), ALLOWED));
         // A session a person opted out of, or that keeps a forwarded agent.
         for session in [
@@ -490,26 +490,29 @@ mod tests {
         };
         // Named a login shell by sshd or login(1): `-l` keeps it one.
         assert_eq!(
-            wrapped(named_login(pts, &[]), ALLOWED),
-            words(&["/made/up/zsh", "-l"])
+            wrapped(&named_login(pts, &[]), ALLOWED),
+            Some(words(&["/made/up/zsh", "-l"]))
         );
         assert_eq!(
-            wrapped(named_login(serial, &[]), ALLOWED),
-            words(&["/made/up/zsh", "-l"])
+            wrapped(&named_login(serial, &[]), ALLOWED),
+            Some(words(&["/made/up/zsh", "-l"]))
         );
         // Made one by its arguments: they are kept, and no `-l` added.
         for args in [&["-l"][..], &["-il"], &["--login"]] {
             let mut expected = vec!["/made/up/zsh"];
             expected.extend_from_slice(args);
-            assert_eq!(wrapped(named_login(pts, args), ALLOWED), words(&expected));
+            assert_eq!(
+                wrapped(&named_login(pts, args), ALLOWED),
+                Some(words(&expected))
+            );
         }
         // On a text console a login shell is left as it is, however it
         // is one; another shell there is wrapped.
-        assert!(wrapped(named_login(console, &[]), ALLOWED).is_none());
-        assert!(wrapped(shell(console, &["-l"], Some("/b")), ALLOWED).is_none());
+        assert!(wrapped(&named_login(console, &[]), ALLOWED).is_none());
+        assert!(wrapped(&shell(console, &["-l"], Some("/b")), ALLOWED).is_none());
         assert_eq!(
-            wrapped(shell(console, &["-i"], Some("/b")), ALLOWED),
-            words(&["/b", "-i"])
+            wrapped(&shell(console, &["-i"], Some("/b")), ALLOWED),
+            Some(words(&["/b", "-i"]))
         );
     }
 

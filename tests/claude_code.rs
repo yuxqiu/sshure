@@ -35,7 +35,7 @@ fn claude_code_signs_through_the_prompt() {
             )),
             shell_words::quote(&format!("Bash({command})")),
         );
-        let mut wrapped = agents.wrap_with_env(&script, &[("HOME", home.clone())]);
+        let wrapped = agents.wrap_with_env(&script, &[("HOME", home.clone())]);
         wait_within(
             CLAUDE_DEADLINE,
             "the prompt",

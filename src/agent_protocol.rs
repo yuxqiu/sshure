@@ -122,7 +122,7 @@ pub(crate) mod tests {
     /// `SSH2_AGENT_IDENTITIES_ANSWER` listing `keys` (blob, comment).
     pub(crate) fn identities_answer(keys: &[(&[u8], &str)]) -> Vec<u8> {
         let mut answer = vec![SSH2_AGENT_IDENTITIES_ANSWER];
-        answer.extend((keys.len() as u32).to_be_bytes());
+        answer.extend(u32::try_from(keys.len()).unwrap().to_be_bytes());
         for (blob, comment) in keys {
             answer.extend(ssh_string(blob));
             answer.extend(ssh_string(comment));
@@ -154,7 +154,7 @@ pub(crate) mod tests {
         assert!(identities(&[SSH2_AGENT_IDENTITIES_ANSWER, 0, 0]).is_err());
         // A list cut short, or with fewer keys than its count says.
         assert!(identities(&answer[..answer.len() - 3]).is_err());
-        let mut more_than_listed = answer.clone();
+        let mut more_than_listed = answer;
         more_than_listed[4] = 3;
         assert!(identities(&more_than_listed).is_err());
     }

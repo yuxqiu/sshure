@@ -2902,6 +2902,44 @@ Decided: 2026-12-20; last changed: 2026-12-22.
   with `CARGO_TARGET_DIR` under `RUNNER_TEMP`, outside the checkout;
   a local build at a tag needs the same. The Nix build has no `.git`.
 
+## Lints
+
+Decided: 2026-12-22.
+
+**What**
+- `Cargo.toml` `[lints.clippy]` turns on `clippy::pedantic` as warnings
+  (`cargo clippy -- -D warnings` makes them errors), less the lints
+  below, and two lints from `clippy::nursery` by name:
+  `redundant_clone` and `needless_pass_by_ref_mut`.
+- A finding that is wrong at one place is kept with
+  `#[expect(lint, reason = "…")]` there, not `allow`: clippy then
+  reports the suppression once it is no longer needed.
+
+**Why**
+- The pedantic lints that stay found real things: arguments taken by
+  value and never consumed, unchecked casts, `filter_map(..).next()`.
+- Left out, each for its reason:
+  - `doc_markdown`: wants backticks around words in prose, such as
+    names of programs.
+  - `missing_errors_doc`, `missing_panics_doc`, `must_use_candidate`:
+    the library is the binary's, read with its code, and has no other
+    users.
+  - `similar_names`, `items_after_statements`: style the code uses on
+    purpose (`rows`/`cols`; a helper next to its one use).
+  - `wildcard_imports`: the tests' `use super::*`.
+  - `unnecessary_debug_formatting`: `{:?}` on a path quotes it and
+    escapes control characters, which a message printed to a terminal
+    needs.
+
+**Rejected**
+- All of `clippy::nursery`: clippy calls the group unfinished. Of its
+  153 findings 93 were `use_self` and 20 `redundant_pub_crate`, which
+  argues against the `pub(crate)` the code uses on purpose.
+- `significant_drop_tightening`: both its findings in `src/` were wrong.
+  `SpareDescriptor::refuse_one` holds the lock across `accept` and the
+  reopen, so the spare is given up and opened again under one lock; the
+  terminal reader holds stdin's lock for its thread's life.
+
 ## Docs for users and developers
 
 Decided: 2026-12-21; last changed: 2026-12-22.

@@ -80,19 +80,19 @@ fn program_env(
 /// words only (portable-pty 0.9.0 `src/cmdbuilder.rs`, `search_path`).
 const PROGRAM_NOT_STARTED: u8 = 127;
 
-pub fn run(command: Vec<OsString>) -> anyhow::Result<ExitCode> {
+pub fn run(command: &[OsString]) -> anyhow::Result<ExitCode> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     // Read once: without it the terminal cannot be wrapped, and the
     // unwrapped program's requests go where it says.
     let socket_dir = SocketDir::from_env();
     let wrapped = match &socket_dir {
-        Ok(dir) => wrap_terminal(command.clone(), stdin.as_fd(), stdout.as_fd(), dir),
+        Ok(dir) => wrap_terminal(command.to_vec(), stdin.as_fd(), stdout.as_fd(), dir),
         Err(no_dir) => Err(anyhow::Error::new(no_dir.clone())),
     };
     match wrapped {
         Ok(wrapped) => serve_program(wrapped),
-        Err(why) => Err(run_unwrapped(command, why, socket_dir.as_ref())),
+        Err(why) => Err(run_unwrapped(command, &why, socket_dir.as_ref())),
     }
 }
 
@@ -108,8 +108,8 @@ pub fn run(command: Vec<OsString>) -> anyhow::Result<ExitCode> {
 /// in it or its descendants. Returns only if the program
 /// cannot be run.
 fn run_unwrapped(
-    command: Vec<OsString>,
-    why: anyhow::Error,
+    command: &[OsString],
+    why: &anyhow::Error,
     socket_dir: Result<&SocketDir, &NoSocketDir>,
 ) -> anyhow::Error {
     use std::os::unix::process::CommandExt;
@@ -134,7 +134,7 @@ fn run_unwrapped(
     eprintln!(
         "{}",
         without_prompts(
-            &why,
+            why,
             format_args!("running {} without prompts", command[0].to_string_lossy()),
             requests_go_to,
         )
@@ -339,7 +339,7 @@ fn serve_program(wrapped: Wrapped) -> anyhow::Result<ExitCode> {
     // Prompts go up only in a terminal registered with the agent.
     let prompts = match registration {
         Some(channel) => {
-            thread::spawn(move || receive_requests(channel, events));
+            thread::spawn(move || receive_requests(&channel, &events));
             Prompts::Shown(terminal)
         }
         None => Prompts::Never,
@@ -509,7 +509,7 @@ fn handle(
     ControlFlow::Continue(match (event, phase) {
         (Event::Ended(ended), _) => return ControlFlow::Break(ended),
         (Event::ProgramOutput(bytes), Phase::Serving) => session.program_output(bytes),
-        (Event::Typed(keys), Phase::Serving) => session.typed(keys),
+        (Event::Typed(keys), Phase::Serving) => session.typed(&keys),
         (Event::Typed(keys), Phase::Ending { .. }) => {
             session.typed_after_end(&keys);
             Vec::new()

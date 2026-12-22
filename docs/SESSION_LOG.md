@@ -1630,3 +1630,15 @@
   that arrive during a prompt stay dropped (passed on late, they would
   cause the same bug in Lig); focus changes during a prompt are not
   replayed.
+
+## 2026-12-22 10:15 UTC
+
+- The resize fix is committed (3e5cda6). The prompt state stays
+  unboxed, with `#[expect(clippy::large_enum_variant)]` and its reason.
+- Clippy's pedantic group is on in `Cargo.toml`, less seven lints
+  (DECISIONS, "Lints"), plus `redundant_clone` and
+  `needless_pass_by_ref_mut` from nursery. Its findings are fixed:
+  arguments that were taken by value and never consumed now take
+  references (`Session::typed` takes `&[u8]`), casts are checked,
+  `DrawnQuery` keeps being taken by `prompt::draw` with an `expect`.
+  Tests pass twice; behaviour unchanged.

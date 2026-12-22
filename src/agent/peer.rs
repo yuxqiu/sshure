@@ -24,7 +24,8 @@ pub fn peer(stream: &UnixStream) -> io::Result<Peer> {
         uid: 0,
         gid: 0,
     };
-    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+    let mut len = libc::socklen_t::try_from(size_of::<libc::ucred>())
+        .expect("a ucred's size fits a socklen_t");
     // SAFETY: the buffer is a `ucred` and `len` is its size, as SO_PEERCRED
     // expects; the fd is open for the duration of the call.
     let result = unsafe {
@@ -33,7 +34,7 @@ pub fn peer(stream: &UnixStream) -> io::Result<Peer> {
             libc::SOL_SOCKET,
             libc::SO_PEERCRED,
             (&raw mut credentials).cast(),
-            &mut len,
+            &raw mut len,
         )
     };
     if result != 0 {

@@ -52,7 +52,10 @@ mod tests {
         // `bits/typesizes.h`, `__PID_T_TYPE` is `__S32_TYPE`), so a pid
         // never exceeds `i32::MAX`.
         assert_eq!(command_line(u32::MAX).unwrap(), Vec::<String>::new());
-        assert!(!command_line(std::process::id()).unwrap().is_empty());
+        assert_ne!(
+            command_line(std::process::id()).unwrap(),
+            Vec::<String>::new()
+        );
     }
 
     fn shown(ancestry: &[u32]) -> Vec<u32> {

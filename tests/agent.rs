@@ -29,7 +29,7 @@ fn inside_a_wrapper_the_prompt_shows_the_key_and_the_chain_and_takes_the_answer(
     for file in ["allowed.txt", "refused.txt"] {
         std::fs::write(agents.path(file), "made-up data\n").unwrap();
     }
-    let mut wrapped = agents.wrap("sh sign.sh allowed.txt refused.txt; echo finished; read line");
+    let wrapped = agents.wrap("sh sign.sh allowed.txt refused.txt; echo finished; read line");
 
     wrapped.wait_for_screen("the first prompt", Screen::prompt_is_up);
     let shown = wrapped.contents();
@@ -284,7 +284,7 @@ fn a_key_added_with_confirm_through_sshure_is_confirmed_only_by_sshure() {
 
     agents.ssh_add(&agents.agent_socket(), &["-c", "key"]);
     std::fs::write(agents.path("data.txt"), "made-up data\n").unwrap();
-    let mut wrapped = agents.wrap("sh sign.sh data.txt; echo finished; read line");
+    let wrapped = agents.wrap("sh sign.sh data.txt; echo finished; read line");
     wrapped.wait_for_screen("the prompt", Screen::prompt_is_up);
     wrapped.type_keys(b"y");
     wrapped.wait_for_screen("the signature", |s| s.contents().contains("data.txt: 0"));
@@ -668,7 +668,10 @@ fn an_agent_out_of_file_descriptors_refuses_clients_and_goes_on() {
                     .unwrap()
             })
             .collect();
-    let lowest_free = (0..).find(|n| !open.contains(n)).unwrap();
+    // One of the first `open.len() + 1` numbers is free.
+    let lowest_free = (0..=u64::try_from(open.len()).unwrap())
+        .find(|n| !open.contains(n))
+        .unwrap();
     // The hard limit stays: the agent inherited this process's.
     let hard = rustix::process::getrlimit(Resource::Nofile).maximum;
     let open = rustix::process::Rlimit {
@@ -680,7 +683,7 @@ fn an_agent_out_of_file_descriptors_refuses_clients_and_goes_on() {
     refused.set_read_timeout(Some(DEADLINE)).unwrap();
     let mut reply = Vec::new();
     refused.read_to_end(&mut reply).unwrap();
-    assert!(reply.is_empty());
+    assert_eq!(reply, Vec::<u8>::new());
     assert!(
         agents.log().contains("out of file descriptors"),
         "{}",
@@ -794,7 +797,7 @@ fn only_child(pid: u32) -> u32 {
 fn removing_every_key_is_asked_once_and_refusing_keeps_them() {
     let agents = Agents::start(&[], &[]);
     agents.add_key_to_backend();
-    let mut wrapped = agents.wrap(
+    let wrapped = agents.wrap(
         "ssh-add -D; echo first $?; ssh-add -l >/dev/null; echo kept $?; read line; \
          ssh-add -D; echo second $?; ssh-add -l; echo finished; read line",
     );

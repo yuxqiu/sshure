@@ -319,7 +319,7 @@ impl Wrapped {
         }
     }
 
-    pub fn type_keys(&mut self, keys: &[u8]) {
+    pub fn type_keys(&self, keys: &[u8]) {
         self.screen.type_keys(keys);
     }
 
