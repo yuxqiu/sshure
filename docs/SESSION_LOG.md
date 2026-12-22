@@ -841,3 +841,664 @@
   the owner.
 - Checks: 157 unit, 19 agent, 4 session-socket, 25 wrap tests pass
   twice; Clippy clean.
+
+## 2026-12-21 08:50 UTC
+
+- Built the owner's choice for round 64 ("lig style mix"): the wrapper
+  asks for the cursor and device attributes at start, holds the program
+  until the reply, tracks the first known row with a libghostty-vt
+  tracked grid reference, puts a prompt below the earlier text (covering
+  the lowest rows only when it does not fit), and repaints from the
+  first known row down. Scrolling the covered rows into scrollback was
+  dropped: libghostty-vt cannot scroll the model without disturbing the
+  program's cursor and scroll region (DECISIONS).
+- Two wrap tests and three session tests; the wrap tests fail on the old
+  code, and two mutations (repaint erasing every row; covered rows not
+  becoming known) make the new tests fail.
+- `the_shell_hook_leaves_a_shell_whose_program_is_gone_alone` failed on
+  the old tree too: keys typed before the prompt of a bash without
+  readline put the output after the prompt. It now matches a row ending
+  in the output; passed five runs in a row.
+- Checks: 162 unit, 19 agent, 4 session-socket, 27 wrap tests pass
+  twice; Clippy clean.
+
+## 2026-12-21 09:00 UTC
+
+- Owner: blanking the earlier text is wrong. Checked tmux (`tty.c`,
+  `tty_start_tty`): it uses the alternate screen with `clear-on-attach`
+  (on by default, `options-table.c`; first reported here as the
+  exception), or scrolls the screen into scrollback with line feeds at
+  the bottom with it off; it never blanks. Proposed A (scroll only what a
+  prompt needs, same bytes to terminal and model) or B (scroll all at
+  start); waiting for the owner.
+- Review round 66: five findings on the start query. Fixed three (one
+  test table for both readers of a DA1 reply; a citation for
+  libghostty-vt's scroll call; the late-reply limit restated, since it
+  can now freeze a nested wrapper). Two wait on the owner's choice.
+- Flake check passed (flake=0) on the start-query tree.
+
+## 2026-12-21 09:02 UTC
+
+- Owner chose B: scroll the screen into scrollback at start. Reverted
+  the start-query design (kept as a patch outside the repo), added
+  `screen::scroll_into_scrollback`, sent with `Session::new`. One wrap
+  test and one session test; both fail with the scroll left out. README
+  says what users see. DECISIONS: the start-query entry is replaced by
+  "The wrapper scrolls the screen into scrollback at start"; round 66's
+  five findings were all in the removed code.
+- Checks: 158 unit, 19 agent, 4 session-socket, 26 wrap tests pass
+  twice; Clippy clean.
+
+## 2026-12-21 09:06 UTC
+
+- Owner asked whether every new terminal gets a screen of blank
+  scrollback (it did, as with tmux). The start scroll now line-feeds
+  from the cursor's row (DECSC, DECSTBM, DECRC first), so only the rows
+  down to the cursor's go into the scrollback: one blank row on a fresh
+  terminal. The wrap test covers both cases and fails with the old
+  bytes.
+
+## 2026-12-21 09:22 UTC
+
+- Owner: tmux shows no blank scrollback; checked `options-table.c`:
+  `clear-on-attach` is on by default, so tmux uses the alternate screen.
+  Corrected the tmux claims in README, code, HANDOFF, DECISIONS and log.
+- Researched the alternate-screen prompt for the owner (DECRQM support
+  in tmux, VTE, libghostty-vt; no alternate screen on the Linux console;
+  1049 and the DECSC slot; kitty's `CSI 22 J`). Recommended it; waiting.
+- Review round 67: six findings; fixed one, five wait on that choice.
+- Fixed a sandbox-only race in
+  `removing_every_key_is_asked_once_and_refusing_keeps_them` (test waited
+  for output a prompt held).
+
+## 2026-12-21 09:32 UTC
+
+- Owner chose the alternate-screen prompt ("Option 1"). Built
+  `screen::PromptScreen`: over a program on the main screen the prompt
+  goes on the alternate screen and is taken down by setting the drawing
+  modes back from the model and leaving it; over a full-screen program
+  it is drawn over and repainted as before. Removed the start scroll.
+  The repaint no longer sends the formatter's `CSI ? 1049 h`, which
+  overwrote a full-screen program's saved cursor.
+- New tests in `screen.rs`, `session.rs` and `tests/wrap.rs`; forcing
+  the old path fails 3 unit tests and the wrap test, leaving modes set
+  fails 22.
+- `removing_every_key_is_asked_once_and_refusing_keeps_them` waited for
+  output the second prompt now hides; it waits for the logged refusal
+  and checks the output once both answers are in.
+- Checks: 162 unit, 19 agent, 4 session-socket, 26 wrap tests pass
+  twice; Clippy clean.
+
+## 2026-12-21 09:52 UTC
+
+- Owner approved asking the terminal for an alternate screen. Built
+  `keys::START_QUERY` (DECRQM 1049 + DA1) sent by `Session::start`; the
+  replies are taken out of their read, keys around them kept; without
+  one a prompt over the main screen is drawn over it and repainted.
+  First version dropped the replies' read whole and lost a typed
+  command in the zsh hook test; fixed.
+- Owner asked whether the alternate screen keeps everything: it keeps
+  the main screen's contents; the limits are shared terminal settings.
+  Probe confirmed an open link is closed in libghostty-vt.
+- Review round 68: four findings (mouse modes reset after set, repaint
+  coverage, duplicated mode list, stale docs); all fixed.
+- Checks: 170 unit, 19 agent, 4 session-socket, 26 wrap tests pass
+  twice; Clippy clean; mutations of the new code fail tests.
+
+## 2026-12-21 10:07 UTC
+
+- Review round 69: nine findings. Fixed: Ps 1 means already on the
+  alternate screen; one count for replies due; agent test waits for the
+  shell between prompts; docs. Recorded: mouse mode in effect, start
+  replies reaching the parent shell (README). Waiting for the owner:
+  terminals without DECRQM taken to have no alternate screen.
+
+## 2026-12-21 10:20 UTC
+
+- Review round 70: three findings, fixed (S7C1T before the start query;
+  a count renamed; two docs). Suite twice, Clippy clean.
+
+## 2026-12-21 10:32 UTC
+
+- Review round 71: four findings, fixed (one list of drawing modes,
+  built at run time; repaint private; docs; the DA1 limit's wording).
+  Suite twice, Clippy clean.
+
+## 2026-12-21 10:47 UTC
+
+- Review round 72: five quality findings, fixed (remove-all rule as a
+  tested plain function; PEN_STATE const; one drawing_state name; doc
+  links; rewraps). Suite twice, Clippy clean.
+
+## 2026-12-21 11:00 UTC
+
+- Review round 73: three findings. Fixed a misplaced doc and two
+  comments. Checked the console claim in vt.c: S7C1T prints `F` there;
+  waiting for the owner (README notes it).
+
+## 2026-12-21 11:13 UTC
+
+- Review round 74: one finding (a test doc), fixed. Probed fish 4.9.3:
+  no terminal query before config.fish, so the hook's exec is safe.
+
+## 2026-12-21 11:24 UTC
+
+- Review round 75: three findings. No start query where prompts never
+  go up (Prompts::Never); start query built from constants; a type for
+  the remove-all verdict proposed to the owner. Suite twice, Clippy
+  clean.
+
+## 2026-12-21 11:37 UTC
+
+- Review round 76: three findings. vte reads only plain parameters as
+  start replies; `Unfinished` enum replaces two fields; tying the
+  prompt query to its count proposed to the owner. Suite twice, Clippy
+  clean.
+
+## 2026-12-21 11:50 UTC
+
+- Review round 77: four findings. Fixed: a program's report after the
+  start DA1 overwriting the terminal's; the rest of a program's key
+  sequence dropped with a late reply; a byte-level test now checks the
+  screen. Recorded: nested wrapper losing its start replies (fails
+  closed). Suite twice, Clippy clean.
+
+## 2026-12-21 12:04 UTC
+
+- Explained the five open owner questions on request.
+- Review round 78: two quality findings, fixed (one `channel::answer`
+  for every verdict; HANDOFF's commit state). Suite twice, Clippy clean.
+
+## 2026-12-21 12:17 UTC
+
+- Owner's answers built: silence means no free alternate screen (kept);
+  no S7C1T for `TERM=linux`; `prompt::draw` takes a `PromptScreen`
+  and a `DrawnQuery` only `prompt_shown` makes; one queue of due
+  replies; the main screen is cleared before a prompt is drawn over it,
+  so every prompt over a shell has a blank background. Mutation checks
+  fail as expected. Re-checked `ssh-add -D` in OpenSSH: message 19 then
+  9; the choice on the remove-all verdict is back with the owner.
+
+## 2026-12-21 12:22 UTC
+
+- Owner chose to refuse message 9 (protocol 1 remove-all) unasked: the
+  remembered remove-all answer and `earlier_remove_all_verdict` are
+  gone; the agent test checks the refusal in the log.
+
+## 2026-12-21 12:55 UTC
+
+- Researched (two agents, citations spot-checked) how other programs
+  show what is behind a modal and handle late terminal replies at exit.
+- Owner's choices built: every prompt on a blank screen
+  (`ProgramScreenCleared`); an ending wrapper reads on while replies
+  are due, up to 10 s (fish's bound). New tests fail without each
+  change.
+
+## 2026-12-21 13:07 UTC
+
+- Owner's choice: no notice when the wrapper keeps a forwarded agent.
+
+## 2026-12-21 13:23 UTC
+
+- Review round 79: five findings. Fixed: wait for due replies on every
+  way out but a gone terminal; reply bookkeeping moved to
+  `wrap/replies.rs`; `Started`/`WrapperState` folded into
+  `serve_program`; a layout test through the drawn prompt. Proposed:
+  the hook wrap rule in Rust. README limits rewritten for users;
+  forwarded-agent notice dropped. Suite twice, Clippy, flake check.
+
+## 2026-12-21 13:52 UTC
+
+- Review round 80: six findings. Fixed: SPA-protected text surviving the
+  erase; S7C1T only with queries (no stray F on release); stale
+  DEVELOPMENT.md limit; prompts decided once (`replies::Prompts`,
+  `DueReplies` enum); AGENTS.md citation. For the owner: a key meant
+  for a withdrawn prompt approving the next. Suite twice, Clippy, flake.
+
+## 2026-12-21 14:07 UTC
+
+- Review round 81: three findings, fixed (left/right margins kept by
+  repainting; timeout warning after raw mode; stale `start_query`
+  docs), plus a test helper for the backend socket. Suite twice, Clippy,
+  flake check.
+
+## 2026-12-21 14:22 UTC
+
+- Review round 82: five findings. Fixed: the request stream's four
+  halves in `terminal_protocol`; a libghostty-vt citation; HANDOFF and
+  README wording. For the owner: dropping the `REPAINTED_EXTRAS` test
+  export (would revise round 65). Suite twice, Clippy, flake check.
+
+## 2026-12-21 14:36 UTC
+
+- Review round 83: two doc findings, no code bug. Re-ran
+  `full_screen_program` over `less` and vim 9.2 on the current drawing
+  (both pass); the Claude Code checks are left for the owner (their
+  account). Fixed the OSC 133 limit's wording.
+
+## 2026-12-21 16:06 UTC
+
+- Owner's answers: keys count only after the prompt is drawn (already
+  so; test added); a terminal asks only callers its wrapper started,
+  others go to the askpass; a closed terminal's socket becomes a link
+  to the agent's own, and a wrapper that cannot take a request sends it
+  to the askpass; tmux's "drawn" is a limit; one startup call
+  (`shell-init`); the API principle added to AGENTS.md.
+- Built: whole-piece input routing, `Session<C>` with the replies due,
+  `AlternateScreen`, `Action<K>`, `wrap/threads.rs` with one event
+  match, the caller rule and links, `sshure shell-init` (shell hooks
+  removed), DECISIONS folded (142 entries to 34). Review rounds 83 and
+  84: doc fixes; `full_screen_program` re-run over less and vim.
+- A state and API survey found a wrong fish line in `--help` (fixed)
+  and the repaint resetting tab stops set before the wrapper (tab stops
+  and modifyOtherKeys no longer restored); its other proposals wait for
+  the owner.
+
+## 2026-12-21 17:05 UTC
+
+- Applied every proposal of the state and API survey (pure event
+  `handle`, enums in key routing, `View` derived, `Paused`, `keys.rs`
+  and `terminal_protocol.rs` split, `KeyForm`), plus tests for the
+  coverage gaps it showed (a resize with a prompt up; the ending phase).
+- Review round 85: eight findings, no bug. Fixed: refusal reasons say
+  why no terminal asked (`NoTerminal`), a wrapper's failure logged on
+  the fallback, the program's variables in one function
+  (`program_env`), a stale comment and four doc passages. Suite twice,
+  Clippy, doc, flake check.
+
+## 2026-12-21 17:19 UTC
+
+- Review round 86: five findings, no bug. Fixed: one `/proc/<pid>/cmdline`
+  parser (`proc::arguments`, empty arguments kept); `send_request`
+  takes a `ShownRequest`; the module check covers zsh's `profileExtra`;
+  stale names in DECISIONS; the prompt tests get the drawn query from
+  `DueReplies`. Suite twice, Clippy, doc, flake check.
+
+## 2026-12-21 17:43 UTC
+
+- Review round 87: nine findings, two low-severity bugs, both fixed.
+  - A shell whose input is `/dev/tty` (`xargs -o bash`) in a wrapped
+    terminal was wrapped again and lost its prompts. Terminals are now
+    compared by device number (`TIOCGDEV`); new integration test.
+  - `shell-init` kept a terminal socket that no longer exists (after an
+    agent restart); it is now kept only while it is there.
+  - Quality: `keys.rs` classifies each piece once; `described` returns
+    the log name with the result; `ClientSocket::asking_terminal` is a
+    pure, unit-tested choice and `SSH_ASKPASS` is lent, not copied; the
+    agent quotes its socket with `shell_init::quoted`; `NoAgent` shows its
+    reason; stale names fixed. Declined: keeping `ProgramAgent` in
+    `Wrapped` (recorded under Rejected).
+
+## 2026-12-21 18:03 UTC
+
+- Review round 88: eight findings, all fixed.
+  - `ConfirmRequest::shown` lists every action, so a new one carrying
+    text cannot skip sanitizing.
+  - The Home Manager module stops with an error on Home Manager older than
+    26.11, where its check for a second agent passed silently.
+  - An agent that starts removes the terminal sockets a killed agent left
+    (they refuse connections); links stay. Agent test extended.
+  - `keys.rs`: one `TerminalInput::prompt_drawn` for session and tests,
+    one `Routes::sequence_route`. `described` no longer passes its reason
+    through a captured variable. Doc fixes (socket directory check,
+    `unsafe` blocks, `/proc` readers, non-interactive bash).
+
+## 2026-12-21 18:22 UTC
+
+- Review round 89: six findings, all fixed.
+  - A client connecting to a terminal's socket in the same wake-up as the
+    terminal's channel closing was reset; the agent now serves the queued
+    clients after the path becomes a link (they reach the askpass). New
+    agent test, made deterministic with SIGSTOP/SIGCONT; it fails without
+    the fix.
+  - A temporary `.link` left by an agent killed while making a link is
+    removed before the next is made.
+  - `Action::map_key` removed (no caller); `session_socket` and
+    `shell_init` narrowed to `pub(crate)` except what `main.rs` uses.
+  - `NamedWrapper` replaced by one `Option` (the running wrapper's
+    terminal).
+  - DECISIONS: the ending-wait sentence corrected, `asking_terminal` name.
+
+## 2026-12-21 18:43 UTC
+
+- Review round 90: six findings, all fixed.
+  - Security (low): `XDG_RUNTIME_DIR` is used only if it is a directory
+    owned by this user with mode 0700 (XDG spec), for every subcommand,
+    so another user cannot plant the agent's socket. New session-socket
+    test and check-script case.
+  - A `TERM` of `dumb` (or unset) is not wrapped: the wrapper runs the
+    program without prompts, and `shell-init` leaves the shell. New
+    wrap test.
+  - New shared modules `wrapped_terminal` and `shell_syntax`;
+    `SocketFiles::insert`; keys test helpers private with `draw_prompt`;
+    the modules check covers `services.ssh-agent`; stale comments fixed.
+
+## 2026-12-21 18:59 UTC
+
+- Review round 91: five findings, all fixed.
+  - The startup lines live in `nix/startup-lines.json`; the Home Manager
+    module fills them in and the wrap tests run them, so the lines written
+    are the lines tested.
+  - `shell-init --wrap` that cannot read the shell still prints the
+    `SSH_AUTH_SOCK` line (and says why). New test.
+  - One `private_to_this_user` directory check; the shared-module list
+    lives only in AGENTS.md; stale names in DECISIONS.
+
+## 2026-12-21 19:14 UTC
+
+- Review round 92: seven findings, all fixed.
+  - `shell-init` wraps only a shell whose input and output are one
+    terminal, as the wrapper requires.
+  - The agent builds the request (reading `/proc`) before it gives the
+    wrapper a stream, so the wrapper's 2 s read bound covers only the write.
+  - One `listening::serve_clients` with `Until { Never, Hangup,
+    NoneWaiting }` replaces three loops.
+  - Shell-init tests moved to `tests/shell_init.rs`; tests name the
+    marking variables through the library's constants.
+  - `checks.modules` checks the startup lines in `docs/manual-setup.md`
+    against `nix/startup-lines.json` (unquoted sshure, as before).
+
+## 2026-12-21 19:31 UTC
+
+- Review round 93: seven findings, all fixed.
+  - Security (low): in an SSH session, an `SSH_AUTH_SOCK` inside sshure's
+    socket directory (the backend's) is no longer kept as a forwarded
+    agent (`SocketDir::contains`). Unit test extended; mutation-checked.
+  - One Nix function fills in the startup lines (`nix/startup-line.nix`)
+    for the module and the manual check; CI runs when
+    `docs/manual-setup.md` changes.
+  - keys: `reply: Option<OwnReply>` per piece, the prompt-drawn flag
+    derived; one flat `PromptDrawn`.
+  - `proc.rs` doc says what it does; shell-init test names no longer say
+    "hook".
+
+## 2026-12-21 19:50 UTC
+
+- Review round 94: nine findings, all fixed.
+  - The agent replies to a registration only after cloning the channel, so
+    a failure there never leaves a wrapper with a dropped socket.
+  - Request streams are sent with `MSG_DONTWAIT`: a stopped wrapper's full
+    channel sends its requests to the askpass instead of blocking them.
+    New unit test.
+  - The wrapper makes everything fallible before the program starts, and
+    each check says what it was doing; the runtime-directory reason is
+    printed once (`NoAgent` displays without it again).
+  - `described` flattened, `confirm` takes the action by value; the
+    log-format doc corrected; the nushell lines are a shared template the
+    module writes and the manual shows (checked).
+  - Not counted, for the owner: with `shellHook`, panes of tmux or
+    screen (and ptys an agent drives) are wrapped by the startup file, so
+    a prompt can go to a pane nobody watches. DECISIONS (top Open item)
+    already covers terminals a program drives; options are skipping
+    wrapping when `TMUX`/`STY` is set, or naming the cost in the README.
+
+## 2026-12-21 20:07 UTC
+
+- Review round 95: six findings; five fixed, one declined.
+  - Bug (low): sending a request to a wrapper stopped after taking its
+    stream could block the agent's thread for as long as the wrapper
+    stayed stopped, when the request was larger than the socket buffer.
+    The send now runs against the same 2 s deadline the wrapper reads
+    with (a per-write timeout alone took two timeouts). New unit test.
+  - The release tarball ships `docs/manual-setup.md`, which the README
+    links to.
+  - The wrapper reads `TERM` once (`TerminalKind::from_term` returns
+    `None` for a terminal that cannot show a prompt); a missing socket
+    directory is one cloneable `NoSocketDir` error; `serve_program`
+    starts the request thread and picks `Prompts` in one match.
+  - Declined: carrying `SSH_ASKPASS` in `Caller` or lending `&Agent`
+    (DECISIONS: it stays with the agent and is lent to `confirm`;
+    recorded as rejected). The duplicated `program_env` loop stays: the
+    two command types share no trait, and a helper is no shorter.
+
+## 2026-12-21 20:50 UTC
+
+- Review round 96: six findings; five fixed, one declined.
+  - Bug (low): a process name in `/proc/<pid>/stat` that is not UTF-8,
+    anywhere above a caller, refused every request from that tree. The
+    file is read as bytes; a process reaped mid-read (`ESRCH`) counts as
+    gone. Unit tests; the `ESRCH` rule mutation-checked.
+  - Bug (low, rare): two agents starting at once over a stale
+    `agent.sock` could leave the running one without its socket. An agent
+    now holds an `flock` on `agent.lock` from before claiming any socket
+    until it has removed them. Unit test, mutation-checked.
+  - Tests take socket names from `SocketDir`; the prompt's three cut
+    helpers are one `fit(text, width, Kept)`; `session-socket` has its own
+    bullet in AGENTS.md and DEVELOPMENT.md.
+  - Declined: the "placeholder" action in `described` is the key
+    described without a comment, which the log is documented to show.
+  - Not changed (optional finding): the registration test keeps its
+    termios check; a behaviour check would race the program's start.
+
+## 2026-12-21 20:52 UTC
+
+- Review round 97: no bug or security finding counted; four quality
+  findings, three fixed and one declined.
+  - `OwnReply` has the two variants the code tells apart (`StartQuery`,
+    `PromptDrawn`).
+  - The wrapper registers its terminal after copying the pty master and
+    making the exit pipe, as its comment says.
+  - The Linux console citation names 6.18 (checked: `handle_esc` has no
+    case for a space and returns to `ESnormal`).
+  - Declined: deciding "is it about a key" once in `confirm`. Both it
+    and `described` ask `Action::key`, the one rule, so no variant can
+    reach one check and not the other.
+  - For the owner (not counted): `ssh -A` to a host without a usable
+    `XDG_RUNTIME_DIR` wraps and then prints the unwrapped notice at each
+    login (fix if wanted: `shell-init` does not wrap when a forwarded
+    agent is kept); restarting a shell drops `argv[0]`, so `rbash`
+    restarts unrestricted (added to the "Shell startup" Open item).
+
+## 2026-12-21 21:50 UTC
+
+- Review round 98 (the first run's bug pass was stopped at the print
+  mode's 10-minute background ceiling; rerun with
+  `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0`): five findings, all fixed.
+  - Bug: with `shellHook`, a login zsh or fish was restarted inside the
+    wrapper from `.zprofile`/`shellInit`, so `.zlogin` and
+    `loginShellInit` (a desktop started there) never ran. The wrapping
+    line now runs after login startup; new check `login-startup`, which
+    fails with the old placement. README: a desktop started by hand from
+    a wrapped console sends its prompts to a console that is not shown.
+  - The wrapper's request thread owns the channel; the second handle and
+    its failure path are gone.
+  - `described` lists the backend's keys only for an action about a key,
+    deciding that once (`list_keys` closure). New unit test.
+  - `repaint`'s doc names the state `EXTRAS` restores; a stale Open item
+    on tab stops and the `OwnReply` names in DECISIONS were corrected.
+
+## 2026-12-21 22:08 UTC
+
+- Review round 99: no bug or security finding; six quality and docs
+  findings, five fixed and one declined.
+  - The manual's step 3 says bash's line goes in `~/.bash_profile` when
+    it exists (a login bash reads only the first of its login files).
+  - `program_agent` decides in a pure function (`program_agent`, the
+    registration passed as a closure) with three unit tests;
+    mutation-checked.
+  - One `socket_holder` says what a refused connection means for both
+    `claim_socket_path` and the dead-socket cleanup (mutation caught by
+    `a_second_agent_does_not_start_and_a_left_over_socket_is_replaced`).
+  - One `within_transfer_time` loop for sending and reading a request;
+    the constant is `REQUEST_TRANSFER_TIMEOUT`.
+  - Two stale DECISIONS references fixed; test imports moved up.
+  - Declined: a `Result<Infallible>` for `serve_clients`; only the
+    never-ending mode cannot return `Ok`, and splitting it out would
+    repeat the loop. The `unreachable!` stays as the loud check.
+
+## 2026-12-21 22:27 UTC
+
+- Review round 100: no bug or security finding; three quality findings,
+  all fixed.
+  - The list of checks lives in `nix/checks.nix` alone (each check
+    described there, the session-socket comment moved to its check);
+    ci.yml, DEVELOPMENT, RUNBOOK and DECISIONS point there.
+  - The release tarball carries `docs/` whole, so the README's links
+    and theirs resolve.
+  - Test helpers name the runtime directory and the agent's log once;
+    `Wrapped::master` renamed.
+  - DECISIONS "Shell startup" Open: a shell `-l` made a login shell runs
+    its login startup again when restarted.
+
+## 2026-12-21 22:54 UTC
+
+- Review round 101: six findings, all fixed.
+  - `shell-init` does not wrap a shell in a session that keeps a
+    forwarded agent (no prompt possible there; no notice at every login
+    on hosts without a runtime directory). New test; mutation-checked.
+    Told the owner, who is asked to confirm.
+  - Home Manager checks: release check off, fixed `stateVersion`, and
+    sshure's own warning matched by text (mutation-checked).
+  - One rule for saying why (`say_to_a_person`, only to a terminal) in
+    `shell-init` and `session-socket`.
+  - A link left in the making by a killed agent is removed by the next
+    agent's cleanup (`socket_dir::link_in_making`); test extended,
+    mutation-checked.
+  - `Taken` removed from `keys.rs`: each take returns only its result.
+  - Stale docs: the four `unsafe` blocks, `fit`, the `wrap_command`
+    tests, HANDOFF's test list, RUNBOOK's Claude Code variables.
+- Owner discussion: the tmux flow (panes are wrapped; a hidden pane's
+  prompt waits unseen; skipping would send every pane to the askpass), so
+  the recommendation changed to keeping it and documenting the cost.
+  `argv[0]` stays dropped (owner agreed with B). Recommended: the
+  wrapper's no-prompt path keeps an inherited sshure socket, the same
+  rule as `shell-init`.
+
+## 2026-12-21 23:09 UTC
+
+- Owner decisions: `ssh -A` sessions stay unwrapped ("this is good");
+  tmux panes stay wrapped, and the README names the wait for a pane not
+  on screen; `argv[0]` stays dropped. Compared with Lig (commit
+  fca2eb7): it also starts the shell from `/proc/<pid>/exe` (dropping
+  `argv[0]`), keeps login status with `-l` (its login files run twice),
+  and has an opt-out variable, `LIG_DISABLE`. Proposed to the owner: a
+  `SSHURE_NO_WRAP` opt-out. Still open: the wrapper's no-prompt path
+  keeping an inherited sshure socket.
+- Review round 102: two findings, fixed: HANDOFF no longer lists the
+  settled tmux question; both 2 s timeouts say the value is chosen, not
+  measured, and why it is safe. Optional, done: `shell_init::print`
+  reads as one match.
+
+## 2026-12-21 23:11 UTC
+
+- Owner: "opt out is good". `SSHURE_NO_WRAP` (set and not empty) keeps
+  `shell-init` from wrapping; tmux's `set-environment -g` reaches new
+  panes (tested, tmux 3.8). README, DECISIONS and AGENTS.md updated. New
+  test, mutation-checked.
+
+## 2026-12-21 23:23 UTC
+
+- Owner: one rule for the socket. `SessionEnv::unprompted` keeps an
+  inherited wrapped-terminal socket that exists (`Unprompted::Inherited`),
+  then a forwarded agent, then the agent's own; `session_socket` and the
+  wrapper's no-prompt paths both use it. New unit and integration tests;
+  mutation-checked.
+- README: plain wording for the Home Manager version and the
+  desktop-from-a-console note.
+- Owner asked why login shells are wrapped and for better options for SSH
+  logins without a forwarded agent. Checked OpenSSH 10.6p2 `session.c`
+  (login shell `argv[0]` `-shell`, `SSH_TTY`), `ssh.c` (`RemoteCommand`
+  refuses a command line), Lig fca2eb7 (restarts login shells with
+  `--login`, login files twice) and Linux 6.18 devices.txt (consoles are
+  major 4, minors 1-63). Proposed: wrap a login shell at the start of its
+  login startup with `-l`, so its login files run once inside the
+  wrapper, and leave text-console login shells alone. Awaiting the owner.
+
+## 2026-12-21 23:46 UTC
+
+- Owner: tmux panes and the askpass are how sshure works, not limits.
+  README has a "Where prompts appear" section for them; the scrolled-back
+  limit reads as the owner worded it.
+- Owner asked about a side panel (as Codex or opencode draw). Explained:
+  those own every cell; sshure passes the program's output through, so a
+  panel needs the program's pty narrowed and redrawn twice per prompt,
+  loses text and images it does not redraw, and keeps the program beside
+  the prompt, which the blank-screen decision rejected. No change.
+
+## 2026-12-21 23:51 UTC
+
+- Option C (owner: "C sounds good"): every interactive shell is wrapped
+  from the first startup line it runs (bash `.profile` and `.bashrc`,
+  zsh `.zshenv`, fish `config.fish`); a shell made a login shell by its
+  name is restarted with `-l`, so its login files run once, inside the
+  wrapper, and it stays a login shell. Text-console login shells
+  (major 4, minors 1-63) are not wrapped. Unit and integration tests,
+  the `login-startup` check (bash, zsh, fish started as `-shell`);
+  both rules mutation-checked. dash, mksh, ksh, yash and busybox sh
+  accept `-l` (checked).
+
+## 2026-12-21 23:56 UTC
+
+- Owner asked why `.zshenv` rather than `.zshrc`; explained (only the
+  earliest file lets login files run once) with the cost (every zsh runs
+  `shell-init`, about 3 ms). Owner: "current design sounds good";
+  recorded in DECISIONS.
+
+## 2026-12-22 00:13 UTC
+
+- Review round 103 (after option C and the one socket rule): five
+  quality and docs findings, all fixed.
+  - `shell-init` reads the session once (`unprompted_here`) and decides
+    both whether to wrap and which socket to set from that value; the
+    pass-through entry points are gone.
+  - `SSH_AUTH_SOCK` is one `AuthSock` (unset, gone, present).
+  - One parser for a shell's arguments (`login`).
+  - `TerminalInput::take` states the read mode once.
+  - "Login files run once" narrowed: files read before the line
+    (`/etc/profile`, `/etc/zshenv`, fish `conf.d`, where Home Manager puts
+    fish plugins) run in both shells; fish 4.9.3 reads `conf.d` before
+    `config.fish` (measured). DECISIONS, module comment and manual setup.
+  - A no-op `set --` removed from the session-socket check.
+
+## 2026-12-22 00:33 UTC
+
+- Review round 104: three quality findings, no bugs; all fixed.
+  - `wrap_command` is the one pure wrap rule: the opt-out and the
+    forwarded agent reach it as one `SessionWrapping` value, read once
+    from the same `unprompted_here` value that sets the socket, and
+    unit-tested.
+  - `SocketDir::is_terminal_socket` replaces `is_asking_socket` and the
+    extra "not the agent's own socket" check in `unprompted`.
+  - The Home Manager module builds every shell's line with one `init`.
+- Owner found the name `Unprompted` confusing (it read as "approved
+  without a prompt"). Renamed to `SessionSocket` (the socket
+  `sshure session-socket` prints), with `SessionEnv::session_socket`,
+  `session_socket_or_no_agent`, `session_socket_here` and
+  `SessionSocket::Agent`.
+
+## 2026-12-22 00:56 UTC
+
+- Review round 105: three quality and docs findings, no bugs; all fixed.
+  - The `set-SSH_AUTH_SOCK` unit's line comes from `startup-line.nix`
+    (`init "sh" false`) like every shell's.
+  - One wait-for-exit loop in the test helpers, with what a timeout shows
+    as a parameter.
+  - DECISIONS "Which callers a terminal asks" Open: a terminal window
+    started from wrapped terminal A, whose shell is not wrapped, is asked
+    about in A.
+
+## 2026-12-22 01:11 UTC
+
+- Review round 106: five quality findings, no bugs; all fixed.
+  - `described` (agent) names its three cases in one match: not
+    described, not listed, listed.
+  - `Taking::UnderPrompt` and `AfterEnd` were one case; now `Withheld`.
+  - `shell-init` without `--wrap` no longer reads whether it is in a
+    wrapped terminal.
+  - `socket_dir` and `terminal_protocol` make public only what the
+    integration tests use (found by narrowing all and letting the
+    compiler name what the tests need); the rest is `pub(crate)`.
+  - SUB has a named constant beside CAN, cited to vte 0.15.0 and
+    libghostty-vt 1.1.0 (checked in their sources).
+
+## 2026-12-22 01:28 UTC
+
+- Review round 107: four quality and docs findings, no bugs.
+  - The two "no prompts" notices are built by one function
+    (`wrap::without_prompts`).
+  - `shell_syntax::quoted` is `pub(crate)`, as DECISIONS says.
+  - A Rejected bullet in "Code structure" that contradicted the current
+    `Session<C>` design is gone.
+  - Not changed: setting the environment in two places is decided
+    ("Where a program's requests go without prompts"); the entry now
+    says why a shared helper was not made.

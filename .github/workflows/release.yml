@@ -84,8 +84,9 @@ jobs:
         id: package
         run: |
           name="sshure-${TAG}-${{ matrix.arch }}-linux"
+          # docs/ whole, so the README's links and theirs resolve.
           mkdir "$name"
-          cp target/release/sshure README.md LICENSE "$name/"
+          cp -r target/release/sshure README.md LICENSE docs "$name/"
           tar --create --gzip --file "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
           echo "name=$name" >> "$GITHUB_OUTPUT"

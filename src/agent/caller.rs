@@ -3,17 +3,25 @@
 
 use std::io;
 
+/// Whether `wrapper` started the caller whose `ancestry` this is (the
+/// caller first, then its parents): it is in the ancestry. A
+/// program that left the process tree on purpose (an editor that
+/// detaches, a daemon) or was started by another process (a container's
+/// runtime) has it no longer, and neither does a caller whose walk ended
+/// at a process `/proc` would not show (`ancestry`).
+pub fn started_by(ancestry: &[u32], wrapper: u32) -> bool {
+    ancestry.contains(&wrapper)
+}
+
 /// The processes whose command lines the question names, outermost first,
 /// ending with the caller. `ancestry` starts with the caller and goes up
 /// through its parents; `wrapper` is the process of the wrapper that asks,
-/// if a wrapper does.
+/// if a wrapper does (one that [`started_by`] the caller).
 ///
 /// With the wrapper among the ancestors, the chain runs from the caller up
 /// to the wrapper's direct child, which is left out (it is the shell the
 /// wrapper runs, the same in every prompt) unless it is the caller.
-/// Otherwise (the askpass asks, or the caller left the wrapper's process
-/// tree, as a detached `ssh` connection master does) it is the caller
-/// alone.
+/// Otherwise (the askpass asks) it is the caller alone.
 pub fn shown_chain(ancestry: &[u32], wrapper: Option<u32>) -> Vec<u32> {
     let position =
         wrapper.and_then(|wrapper| (1..ancestry.len()).find(|&i| ancestry[i] == wrapper));
@@ -28,16 +36,14 @@ pub fn shown_chain(ancestry: &[u32], wrapper: Option<u32>) -> Vec<u32> {
 /// ends below such a process (a `sudo` between the caller and its shell).
 /// `pid` itself must be readable.
 pub fn ancestry(pid: u32) -> io::Result<Vec<u32>> {
-    ancestry_from(pid, |pid| {
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-    })
+    ancestry_from(pid, |pid| std::fs::read(format!("/proc/{pid}/stat")))
 }
 
 /// As [`ancestry`], with each process's `/proc/<pid>/stat` read by
 /// `read_stat`.
 fn ancestry_from(
     pid: u32,
-    mut read_stat: impl FnMut(u32) -> io::Result<String>,
+    mut read_stat: impl FnMut(u32) -> io::Result<Vec<u8>>,
 ) -> io::Result<Vec<u32>> {
     let mut ancestry = vec![pid];
     let mut current = pid;
@@ -46,10 +52,7 @@ fn ancestry_from(
             Ok(stat) => stat,
             Err(e)
                 if current != pid
-                    && matches!(
-                        e.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                    ) =>
+                    && (is_gone(&e) || e.kind() == io::ErrorKind::PermissionDenied) =>
             {
                 ancestry.pop();
                 return Ok(ancestry);
@@ -59,7 +62,10 @@ fn ancestry_from(
         let parent = parent_pid(&stat).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("/proc/{current}/stat has no parent pid: {stat:?}"),
+                format!(
+                    "/proc/{current}/stat has no parent pid: {:?}",
+                    String::from_utf8_lossy(&stat)
+                ),
             )
         })?;
         if parent == 0 {
@@ -71,12 +77,26 @@ fn ancestry_from(
 }
 
 /// The parent pid in the contents of `/proc/<pid>/stat`: the fourth field.
-/// The second, the command name in parentheses, may itself contain spaces
-/// and parentheses, so the fields are counted from the last `)`
-/// (proc_pid_stat(5), man-pages 6.20).
-fn parent_pid(stat: &str) -> Option<u32> {
-    let (_, after_name) = stat.rsplit_once(')')?;
+/// The second, the command name in parentheses, is written as the process
+/// set it, unescaped (`do_task_stat` calls `proc_task_name(m, task,
+/// false)`, Linux 6.18 fs/proc/array.c:589), so it may contain spaces,
+/// parentheses and bytes that are not UTF-8. The fields are counted from
+/// the last `)` (proc_pid_stat(5), man-pages 6.20), after which they are
+/// ASCII.
+fn parent_pid(stat: &[u8]) -> Option<u32> {
+    let name_end = stat.iter().rposition(|&byte| byte == b')')?;
+    let after_name = std::str::from_utf8(&stat[name_end + 1..]).ok()?;
     after_name.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Whether reading a `/proc/<pid>` file failed because the process is gone:
+/// its directory is (`NotFound`), or it was reaped after the file was
+/// opened, which the read reports as `ESRCH` (`proc_single_show` for
+/// `stat`, `proc_pid_cmdline_read` for `cmdline`, Linux 6.18
+/// fs/proc/base.c:800 and :393).
+fn is_gone(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::NotFound
+        || e.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
 }
 
 /// The command line of process `pid`. Empty for one with none to show: a
@@ -85,23 +105,17 @@ fn parent_pid(stat: &str) -> Option<u32> {
 pub fn command_line(pid: u32) -> io::Result<Vec<String>> {
     match std::fs::read(format!("/proc/{pid}/cmdline")) {
         Ok(cmdline) => Ok(argv(&cmdline)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) if is_gone(&e) => Ok(Vec::new()),
         Err(e) => Err(e),
     }
 }
 
-/// The arguments in the contents of `/proc/<pid>/cmdline`: each one ends in
-/// a null byte (proc_pid_cmdline(5), man-pages 6.20). Bytes that are not
-/// UTF-8 are replaced, since the arguments are only shown.
-/// A zombie's file is empty (same page).
+/// The arguments in the contents of `/proc/<pid>/cmdline`
+/// (`proc::arguments`). Bytes that are not UTF-8 are replaced, since the
+/// arguments are only shown.
 fn argv(cmdline: &[u8]) -> Vec<String> {
-    if cmdline.is_empty() {
-        return Vec::new();
-    }
-    cmdline
-        .strip_suffix(b"\0")
-        .unwrap_or(cmdline)
-        .split(|&byte| byte == 0)
+    crate::proc::arguments(cmdline)
+        .into_iter()
         .map(|arg| String::from_utf8_lossy(arg).into_owned())
         .collect()
 }
@@ -125,7 +139,7 @@ mod tests {
     /// a pid not in it reads as `error`.
     fn walked(pid: u32, table: &[(u32, u32)], error: io::ErrorKind) -> io::Result<Vec<u32>> {
         ancestry_from(pid, |pid| match table.iter().find(|(p, _)| *p == pid) {
-            Some((_, parent)) => Ok(format!("{pid} (made up) S {parent} 1 1 0")),
+            Some((_, parent)) => Ok(format!("{pid} (made up) S {parent} 1 1 0").into_bytes()),
             None => Err(io::Error::from(error)),
         })
     }
@@ -143,6 +157,14 @@ mod tests {
         for error in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied] {
             assert_eq!(walked(30, &table, error).unwrap(), [30, 20]);
         }
+        // An ancestor reaped between opening its stat and reading it.
+        let reaped = ancestry_from(30, |pid| match pid {
+            30 => Ok(b"30 (made up) S 20 1 1 0".to_vec()),
+            _ => Err(io::Error::from_raw_os_error(
+                rustix::io::Errno::SRCH.raw_os_error(),
+            )),
+        });
+        assert_eq!(reaped.unwrap(), [30]);
         // Other errors are not taken as a hidden process.
         assert!(walked(30, &table, io::ErrorKind::InvalidData).is_err());
     }
@@ -156,7 +178,7 @@ mod tests {
 
     #[test]
     fn a_stat_with_no_parent_is_an_error() {
-        let ancestry = ancestry_from(30, |_| Ok("30 (made up)".to_owned()));
+        let ancestry = ancestry_from(30, |_| Ok(b"30 (made up)".to_vec()));
         assert_eq!(ancestry.unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
@@ -185,24 +207,47 @@ mod tests {
     }
 
     #[test]
-    fn the_parent_pid_is_read_after_the_command_name() {
-        assert_eq!(parent_pid("42 (ssh) S 41 42 41 0 -1"), Some(41));
-        assert_eq!(parent_pid("42 (a) b (c) S 7 42 41 0 -1"), Some(7));
-        assert_eq!(parent_pid("42 (ssh"), None);
+    fn a_wrapper_started_only_the_callers_it_is_an_ancestor_of() {
+        // ssh ← git ← zsh ← wrapper ← terminal.
+        assert!(started_by(&[4, 3, 2, WRAPPER, 1], WRAPPER));
+        // A caller in a session of its own is still its parent's child.
+        assert!(started_by(&[4, WRAPPER, 1], WRAPPER));
+        // Reparented to the first process, or under a container runtime.
+        assert!(!started_by(&[4, 1], WRAPPER));
+        assert!(!started_by(&[4, 3, 1], WRAPPER));
+        // The wrapper itself counts as its own.
+        assert!(started_by(&[WRAPPER, 1], WRAPPER));
     }
 
     #[test]
-    fn arguments_are_split_at_null_bytes() {
-        assert_eq!(
-            argv(b"ssh\0git@example.org\0git-receive-pack 'demo.git'\0"),
-            ["ssh", "git@example.org", "git-receive-pack 'demo.git'"]
-        );
-        assert_eq!(argv(b"a\0\0b\0"), ["a", "", "b"]);
-        assert_eq!(
-            argv(b"title set by the process"),
-            ["title set by the process"]
-        );
-        assert_eq!(argv(b"caf\xe9\0"), ["caf\u{fffd}"]);
-        assert_eq!(argv(b""), Vec::<String>::new());
+    fn the_parent_pid_is_read_after_the_command_name() {
+        assert_eq!(parent_pid(b"42 (ssh) S 41 42 41 0 -1"), Some(41));
+        assert_eq!(parent_pid(b"42 (a) b (c) S 7 42 41 0 -1"), Some(7));
+        assert_eq!(parent_pid(b"42 (caf\xe9) S 41 42 41 0 -1"), Some(41));
+        assert_eq!(parent_pid(b"42 (ssh"), None);
+    }
+
+    #[test]
+    fn a_process_whose_name_is_not_utf8_has_an_ancestry() {
+        use std::os::unix::ffi::OsStrExt;
+        // The kernel names a process after the file it runs; this link's
+        // name is not UTF-8.
+        let sleep = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("sleep"))
+            .find(|path| path.is_file())
+            .expect("sleep is on PATH");
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        std::os::unix::fs::symlink(sleep, &link).unwrap();
+        let mut child = std::process::Command::new(&link).arg("10").spawn().unwrap();
+        let ancestry = ancestry(child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(ancestry.unwrap()[..2], [child.id(), std::process::id()]);
+    }
+
+    #[test]
+    fn arguments_that_are_not_utf8_are_shown_replaced() {
+        assert_eq!(argv(b"caf\xe9\0\0"), ["caf\u{fffd}", ""]);
     }
 }

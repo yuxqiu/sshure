@@ -3,14 +3,14 @@
 
 use std::io::{Read, Write};
 use std::ops::{Deref, DerefMut};
-use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::thread;
 
 mod common;
-use common::{Screen, StandInAgent, Wrapped, demo_request, wait_for};
+use common::{Screen, StandInAgent, Wrapped, demo_request, runtime_dir, wait_for};
 use sshure::terminal_protocol::Verdict;
+use sshure::wrapped_terminal::WRAPPED_TTY_VARIABLE;
 
 /// A wrapper under test, and the stand-in agent it registered with.
 struct WrapTest {
@@ -29,16 +29,6 @@ impl DerefMut for WrapTest {
     fn deref_mut(&mut self) -> &mut Wrapped {
         &mut self.wrapped
     }
-}
-
-/// A runtime directory inside `dir`.
-fn runtime_dir(dir: &Path) -> PathBuf {
-    let runtime_dir = dir.join("runtime");
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&runtime_dir)
-        .unwrap();
-    runtime_dir
 }
 
 /// Runs `sshure wrap -- <command>` in `dir`, with its runtime directory
@@ -114,6 +104,54 @@ fn prompt_over_a_full_screen_program_takes_the_answer_and_restores_the_screen() 
     );
 }
 
+/// Starts `sshure wrap -- <program>` from a shell that first prints
+/// `before`, with a stand-in agent.
+fn start_after_text(dir: &Path, before: &str, program: &str) -> WrapTest {
+    let runtime_dir = runtime_dir(dir);
+    let agent = StandInAgent::listen(&runtime_dir);
+    let script = format!(
+        "printf '{before}'; exec {} wrap -- sh -c '{program}'",
+        env!("CARGO_BIN_EXE_sshure")
+    );
+    let wrapped = Wrapped::start_plain(dir, &runtime_dir, &["sh", "-c", &script], &[]);
+    WrapTest { wrapped, agent }
+}
+
+/// Asks with `demo_request`, answers `y`, and waits for the prompt to go.
+fn ask_and_allow(wrapped: &mut WrapTest) {
+    let reply = request(wrapped, demo_request("demo-key"));
+    wrapped.wait_for_screen("the prompt", Screen::prompt_is_up);
+    wrapped.type_keys(b"y");
+    assert_eq!(reply.join().unwrap(), Verdict::Allow.encode());
+    wrapped.wait_for_screen("the prompt to go", |s| !s.prompt_is_up());
+}
+
+#[test]
+fn text_on_screen_before_the_wrapper_starts_stays_through_a_prompt() {
+    // The test terminal's contents include its scrollback, which stays
+    // empty: the earlier lines stay where they are, and the program goes
+    // on below them.
+    for (earlier, contents) in [
+        (
+            "before 1\\nbefore 2\\nbefore 3\\n",
+            "before 1\nbefore 2\nbefore 3\nprogram",
+        ),
+        ("", "program"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wrapped = start_after_text(dir.path(), earlier, "printf program; read line");
+        wrapped.wait_for_screen("the program's output", |s| s.contents().contains("program"));
+        assert_eq!(wrapped.contents(), contents);
+        let before = wrapped.state();
+
+        ask_and_allow(&mut wrapped);
+        wrapped.wait_for_screen("the screen to be restored", |s| s.state() == before);
+
+        wrapped.type_keys(b"\r");
+        assert!(wrapped.wait_for_exit().success());
+    }
+}
+
 #[test]
 fn the_program_gets_the_terminals_socket_and_not_the_inherited_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -129,13 +167,15 @@ fn the_program_gets_the_terminals_socket_and_not_the_inherited_one() {
         &[
             "sh",
             "-c",
-            // `sshure session-socket`, which a shell's startup sets
-            // SSH_AUTH_SOCK to, keeps the terminal's socket and points any
+            // `sshure session-socket` (nushell's startup sets
+            // SSH_AUTH_SOCK to it; the other shells' `shell-init` follows
+            // the same rule) keeps the terminal's socket and points any
             // other socket at the agent's own.
             &format!(
-                "export SSH_AUTH_SOCK=\"$({sshure} session-socket)\"; echo \"socket=$SSH_AUTH_SOCK\"; [ \"$SSHURE_WRAPPED_TTY\" = \"$(tty)\" ] && echo same-tty; \
+                "export SSH_AUTH_SOCK=\"$({sshure} session-socket)\"; echo \"socket=$SSH_AUTH_SOCK\"; [ \"${tty}\" = \"$(tty)\" ] && echo same-tty; \
                  SSH_AUTH_SOCK=/elsewhere; export SSH_AUTH_SOCK=\"$({sshure} session-socket)\"; echo \"other=$SSH_AUTH_SOCK\"",
-                sshure = env!("CARGO_BIN_EXE_sshure")
+                sshure = env!("CARGO_BIN_EXE_sshure"),
+                tty = WRAPPED_TTY_VARIABLE,
             ),
         ],
         &[("SSH_AUTH_SOCK", gone.into())],
@@ -170,12 +210,10 @@ fn in_an_ssh_session_the_program_keeps_the_forwarded_agent() {
         ],
     );
     assert!(wrapped.wait_for_exit().success());
-    // The notice is longer than the screen is wide.
-    let shown = wrapped.contents().replace('\n', "");
-    assert!(
-        shown.contains("socket=/made-up/forwarded.sock.")
-            && shown.contains("requests go to the forwarded agent at /made-up/forwarded.sock."),
-        "{shown}"
+    // The program gets the forwarded agent, and the wrapper says nothing.
+    assert_eq!(
+        wrapped.contents().trim_end(),
+        "socket=/made-up/forwarded.sock."
     );
     assert!(!agent.has_registrations());
 }
@@ -211,220 +249,38 @@ fn without_an_agent_the_program_runs_with_the_agents_own_socket_and_a_warning() 
     );
 }
 
-/// A shell's startup file and its environment, for the hook tests: the
-/// file prints `rc:<SSHURE_WRAPPED_TTY>.` and then sources the hook.
-struct ShellSetup {
-    /// Where the shell reads the startup file, relative to the home.
-    startup_file: &'static str,
-    /// The line that prints the marker, in the shell's language.
-    marker: &'static str,
-    /// Lines that set `SSHURE_WRAPPED_TTY` to this shell's terminal when
-    /// `SSHURE_WRAPPER_PID` is `{pid}`, as a terminal inherits them from a
-    /// wrapper that has since ended and whose pty number is reused.
-    left_by_an_ended_wrapper: &'static str,
-    hook: &'static str,
-    /// Variables naming the home's configuration, for shells that need them.
-    env: &'static [(&'static str, &'static str)],
-}
-
-const SH_LEFT_BY_AN_ENDED_WRAPPER: &str =
-    "if [ \"${SSHURE_WRAPPER_PID-}\" = {pid} ]; then export SSHURE_WRAPPED_TTY=\"$(tty)\"; fi";
-const BASH: ShellSetup = ShellSetup {
-    startup_file: ".bashrc",
-    marker: "echo \"rc:${SSHURE_WRAPPED_TTY-}.\"",
-    left_by_an_ended_wrapper: SH_LEFT_BY_AN_ENDED_WRAPPER,
-    hook: "sshure.sh",
-    env: &[],
-};
-// An .zshrc of its own also keeps zsh from offering its first-run setup.
-const ZSH: ShellSetup = ShellSetup {
-    startup_file: ".zshrc",
-    marker: "echo \"rc:${SSHURE_WRAPPED_TTY-}.\"",
-    left_by_an_ended_wrapper: SH_LEFT_BY_AN_ENDED_WRAPPER,
-    hook: "sshure.sh",
-    env: &[("ZDOTDIR", "")],
-};
-const FISH: ShellSetup = ShellSetup {
-    startup_file: ".config/fish/config.fish",
-    marker: "echo \"rc:$SSHURE_WRAPPED_TTY.\"",
-    left_by_an_ended_wrapper: "if test \"$SSHURE_WRAPPER_PID\" = {pid}\n    set -gx SSHURE_WRAPPED_TTY (tty)\nend",
-    hook: "sshure.fish",
-    env: &[("XDG_CONFIG_HOME", ".config")],
-};
-
-/// Starts `shell` in a plain test pty with a stand-in agent (returned), its startup
-/// file sourcing the hook (with `@sshure@` replaced by this sshure).
-fn start_with_hook(
-    dir: &Path,
-    setup: &ShellSetup,
-    shell: &[&str],
-    extra_env: &[(&str, std::ffi::OsString)],
-    before_hook: &str,
-) -> (Wrapped, StandInAgent) {
-    let runtime_dir = runtime_dir(dir);
-    let agent = StandInAgent::listen(&runtime_dir);
-    let startup_file = dir.join(setup.startup_file);
-    std::fs::create_dir_all(startup_file.parent().unwrap()).unwrap();
-    let hook = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("shell")
-            .join(setup.hook),
-    )
-    .unwrap()
-    .replace("@sshure@", env!("CARGO_BIN_EXE_sshure"));
-    std::fs::write(
-        &startup_file,
-        format!("{}\n{before_hook}\n{hook}", setup.marker),
-    )
-    .unwrap();
-    let mut env = vec![("HOME", dir.as_os_str().to_owned())];
-    for (name, relative) in setup.env {
-        env.push((name, dir.join(relative).into()));
-    }
-    env.extend(extra_env.iter().cloned());
-    (Wrapped::start_plain(dir, &runtime_dir, shell, &env), agent)
-}
-
-/// The hook starts an interactive shell again inside `sshure wrap`, with
-/// its arguments, and there leaves it as it is: the startup file runs
-/// once outside the wrapper and once inside. `extra_env` and
-/// `before_hook` set up the terminal before the hook runs.
-fn the_hook_wraps_once(
-    setup: &ShellSetup,
-    shell: &[&str],
-    extra_env: &[(&str, std::ffi::OsString)],
-    before_hook: &str,
-) {
+#[test]
+fn a_wrapper_whose_program_exits_at_once_waits_for_the_terminals_replies() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut wrapped, _agent) = start_with_hook(dir.path(), setup, shell, extra_env, before_hook);
-    wrapped.wait_for_screen("the startup file to run inside the wrapper", |s| {
-        s.contents().contains("rc:/dev/pts/")
-    });
-    wrapped.type_keys(b"echo \"in:$SSHURE_WRAPPED_TTY:\"\r");
-    wrapped.wait_for_screen("the wrapped shell to run a command", |s| {
-        s.contents().contains("in:/dev/pts/")
-    });
-    let contents = wrapped.contents();
-    let wrapped_tty = contents
-        .split("rc:")
-        .find_map(|rest| rest.strip_prefix("/dev/pts/"))
-        .and_then(|rest| rest.split('.').next())
-        .unwrap();
+    let runtime_dir = runtime_dir(dir.path());
+    let _agent = StandInAgent::listen(&runtime_dir);
+    // The wrapped program exits at once; then the shell that started the
+    // wrapper reads a line, as a parent shell reads the next command.
+    let script = format!(
+        "{} wrap -- touch program-ran; touch wrapper-ended; \
+         IFS= read -r line; echo \"next:${{#line}}\"",
+        env!("CARGO_BIN_EXE_sshure")
+    );
+    let mut wrapped = Wrapped::start_plain(dir.path(), &runtime_dir, &["sh", "-c", &script], &[]);
+    // The test terminal answers only when its output is taken in, so until
+    // then it is a terminal whose replies are slow.
+    let (program_ran, wrapper_ended) = (
+        dir.path().join("program-ran"),
+        dir.path().join("wrapper-ended"),
+    );
+    wait_for("the program to run", || program_ran.exists(), String::new);
+    assert!(!wrapper_ended.exists(), "ended before the replies came");
+    wrapped.wait_for_screen("the wrapper to end", |_| wrapper_ended.exists());
+    wrapped.type_keys(b"typed\r");
+    wrapped.wait_for_screen("the shell's line", |s| s.contents().contains("next:"));
+    // The length of the line read: replies left in it would print as
+    // escape sequences, which the screen would not show.
     assert!(
-        contents.contains("rc:.") && contents.contains(&format!("in:/dev/pts/{wrapped_tty}:")),
-        "{contents}"
+        wrapped.contents().contains("next:5"),
+        "{}",
+        wrapped.contents()
     );
-    assert_eq!(contents.matches("rc:").count(), 2, "{contents}");
-    wrapped.type_keys(b"exit\r");
     wrapped.wait_for_exit();
-}
-
-#[test]
-fn the_shell_hook_wraps_bash_once() {
-    the_hook_wraps_once(&BASH, &["bash", "-i"], &[], "");
-}
-
-#[test]
-fn the_shell_hook_wraps_a_zsh_login_shell_once() {
-    the_hook_wraps_once(&ZSH, &["zsh", "-l"], &[], "");
-}
-
-#[test]
-fn the_shell_hook_wraps_fish_once() {
-    the_hook_wraps_once(&FISH, &["fish", "-i"], &[], "");
-}
-
-/// A terminal (a tmux pane, say) can inherit `SSHURE_WRAPPED_TTY` and
-/// `SSHURE_WRAPPER_PID` from a wrapper that has ended, and be given that
-/// wrapper's pty number again: the hook still wraps it.
-#[test]
-fn the_shell_hook_wraps_a_terminal_whose_wrapper_has_ended() {
-    let mut ended = std::process::Command::new("true").spawn().unwrap();
-    ended.wait().unwrap();
-    let ended_pid = ended.id().to_string();
-    for (setup, shell) in [(&BASH, ["bash", "-i"]), (&FISH, ["fish", "-i"])] {
-        the_hook_wraps_once(
-            setup,
-            &shell,
-            &[(sshure::wrap::WRAPPER_PID_VARIABLE, ended_pid.clone().into())],
-            &setup.left_by_an_ended_wrapper.replace("{pid}", &ended_pid),
-        );
-    }
-}
-
-#[test]
-fn the_shell_hook_on_a_terminal_sshure_cannot_wrap_runs_the_shell_once_more() {
-    let dir = tempfile::tempdir().unwrap();
-    // A relative XDG_RUNTIME_DIR, which the wrapper refuses to use.
-    let (mut wrapped, _agent) = start_with_hook(
-        dir.path(),
-        &BASH,
-        &["bash", "-i"],
-        &[("XDG_RUNTIME_DIR", "relative".into())],
-        "",
-    );
-    wrapped.wait_for_screen("the shell to run again unwrapped", |s| {
-        s.contents().contains("without prompts") && s.contents().contains("rc:/dev/pts/")
-    });
-    wrapped.type_keys(b"echo \"sock=${SSH_AUTH_SOCK-unset}.\"\r");
-    wrapped.wait_for_screen("the shell to answer", |s| {
-        s.contents().contains("sock=unset.")
-    });
-    let contents = wrapped.contents();
-    assert_eq!(contents.matches("rc:").count(), 2, "{contents}");
-    wrapped.type_keys(b"exit\r");
-    wrapped.wait_for_exit();
-}
-
-/// A shell whose program was replaced since it started (an upgrade) cannot
-/// be started again from its path, so the hook leaves it running as it is.
-#[test]
-fn the_shell_hook_leaves_a_shell_whose_program_is_gone_alone() {
-    for (setup, name) in [(&BASH, "bash"), (&FISH, "fish")] {
-        let dir = tempfile::tempdir().unwrap();
-        let installed = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-            .map(|dir| dir.join(name))
-            .find(|path| path.is_file())
-            .unwrap();
-        let program = dir.path().join(format!("made-up-{name}"));
-        std::fs::copy(installed, &program).unwrap();
-        let (mut wrapped, _agent) = start_with_hook(
-            dir.path(),
-            setup,
-            &[program.to_str().unwrap(), "-i"],
-            &[],
-            &format!("rm -f '{}'", program.display()),
-        );
-        wrapped.wait_for_screen("the startup file to run", |s| s.contents().contains("rc:."));
-        wrapped.type_keys(b"echo al''ive\r");
-        wrapped.wait_for_screen("the shell to run a command", |s| {
-            s.contents().lines().any(|line| line.trim_end() == "alive")
-        });
-        let contents = wrapped.contents();
-        assert_eq!(contents.matches("rc:").count(), 1, "{contents}");
-        wrapped.type_keys(b"exit\r");
-        wrapped.wait_for_exit();
-    }
-}
-
-#[test]
-fn the_shell_hook_leaves_a_shell_given_a_command_alone() {
-    for (setup, shell) in [
-        (
-            &BASH,
-            ["bash", "-ic", "echo \"ran:${SSHURE_WRAPPED_TTY-}.\""],
-        ),
-        (&FISH, ["fish", "-ic", "echo \"ran:$SSHURE_WRAPPED_TTY.\""]),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut wrapped, _agent) = start_with_hook(dir.path(), setup, &shell, &[], "");
-        let status = wrapped.wait_for_exit();
-        let contents = wrapped.contents();
-        assert!(
-            status.success() && contents.contains("rc:.") && contents.contains("ran:."),
-            "{status:?}\n{contents}"
-        );
-    }
 }
 
 #[test]
@@ -499,6 +355,34 @@ fn less_scrolled(dir: &Path) -> WrapTest {
     wrapped.type_keys(b"d");
     wrapped.wait_for_screen("less to scroll", |s| s.contents().starts_with("line 13\n"));
     wrapped
+}
+
+#[test]
+fn a_resize_with_a_prompt_up_lays_it_out_again_and_reaches_the_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wrapped = less_scrolled(dir.path());
+    let reply = request(&wrapped, demo_request("demo-key"));
+    wrapped.wait_for_screen("the prompt", Screen::prompt_is_up);
+    let frame_column = |s: &Screen| {
+        s.contents()
+            .lines()
+            .find_map(|line| line.chars().position(|c| c == '╭'))
+    };
+    let before = frame_column(&wrapped.screen).expect("the prompt has a frame");
+
+    wrapped.resize(30, 100);
+    // The prompt is laid out again, centred on the wider screen.
+    wrapped.wait_for_screen("the prompt at the new size", |s| {
+        s.prompt_is_up() && frame_column(s) == Some(before + 10)
+    });
+    wrapped.type_keys(b"y");
+    assert_eq!(reply.join().unwrap(), Verdict::Allow.encode());
+    // less has the new size too: it fills 29 rows, from line 13.
+    wrapped.wait_for_screen("less to fill the taller screen", |s| {
+        !s.prompt_is_up() && s.contents().contains("line 41\n")
+    });
+    wrapped.type_keys(b"q");
+    assert!(wrapped.wait_for_exit().success());
 }
 
 #[test]
@@ -646,10 +530,11 @@ fn a_wrapper_that_cannot_wrap_its_terminal_warns_and_runs_the_program() {
     let runtime_dir = runtime_dir(dir.path());
     // A wrapper inside the wrapper, its standard output sent to a file:
     // the program runs unwrapped, with the agent's own socket, and the
-    // terminal named so the shell hook does not try again.
+    // terminal named so `sshure shell-init` does not try again.
     let script = format!(
-        "{} wrap -- sh -c 'echo \"sock=$SSH_AUTH_SOCK tty=$SSHURE_WRAPPED_TTY same=$([ \"$SSHURE_WRAPPED_TTY\" = \"$(tty)\" ] && echo yes)\"; exit 3' > out.txt; echo \"inner exit $?\"; cat out.txt",
-        env!("CARGO_BIN_EXE_sshure")
+        "{sshure} wrap -- sh -c 'echo \"sock=$SSH_AUTH_SOCK tty=${tty} same=$([ \"${tty}\" = \"$(tty)\" ] && echo yes)\"; exit 3' > out.txt; echo \"inner exit $?\"; cat out.txt",
+        sshure = env!("CARGO_BIN_EXE_sshure"),
+        tty = WRAPPED_TTY_VARIABLE,
     );
     let wrapped = Wrapped::start(dir.path(), &runtime_dir, &["sh", "-c", &script], &[]);
     wrapped.wait_for_screen("the inner program's line to be shown", |screen| {
@@ -809,4 +694,33 @@ fn keys_typed_while_the_wrapper_registers_neither_echo_nor_signal() {
     wrapped.wait_for_screen("the program to start", |s| s.contents().contains("started"));
     wrapped.type_keys(b"\r");
     assert!(wrapped.wait_for_exit().success());
+}
+
+/// A program the wrapper runs without prompts inside a wrapped terminal
+/// keeps that terminal's socket, which asks there about the programs its
+/// wrapper started, rather than being sent to the askpass window.
+#[test]
+fn a_program_run_without_prompts_keeps_the_wrapped_terminals_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime_dir = runtime_dir(dir.path());
+    let socket_dir = sshure::socket_dir::SocketDir::in_runtime_dir(&runtime_dir);
+    socket_dir.create().unwrap();
+    let terminal_socket = socket_dir.terminal(4242, 0);
+    let _terminal = std::os::unix::net::UnixListener::bind(&terminal_socket).unwrap();
+    let mut wrapped = Wrapped::start(
+        dir.path(),
+        &runtime_dir,
+        &["sh", "-c", "echo \"sock=$SSH_AUTH_SOCK.\""],
+        &[
+            ("TERM", "dumb".into()),
+            ("SSH_AUTH_SOCK", terminal_socket.clone().into()),
+        ],
+    );
+    assert!(wrapped.wait_for_exit().success());
+    let contents = wrapped.contents().replace('\n', "");
+    assert!(
+        contents.contains(&format!("sock={}.", terminal_socket.display()))
+            && contents.contains("keep going to"),
+        "{contents}"
+    );
 }

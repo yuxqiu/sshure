@@ -1,10 +1,9 @@
 # Home Manager: `sshure agent` as a user service, and `SSH_AUTH_SOCK`
-# pointing at it in the session. Needs Home Manager 26.11 or later, the
-# first release with `sshAuthSock.enable` (release-26.05's
-# `modules/misc/ssh-auth-sock.nix` has only `sshAuthSock.initialization`).
+# pointing at it in the session.
 { defaultPackage }:
 {
   config,
+  options,
   lib,
   pkgs,
   ...
@@ -12,13 +11,14 @@
 let
   cfg = config.services.sshure;
   sshure = lib.getExe cfg.package;
-  # A shell hook (`shell/`) for this package, run as early as the shell's
-  # interactive setup allows, so the setup runs once, inside the wrapper.
-  hook =
-    file:
-    lib.mkBefore (
-      builtins.replaceStrings [ "@sshure@" ] [ sshure ] (builtins.readFile (../../shell + "/${file}"))
-    );
+  # The line a shell's startup file runs (`sshure shell-init`): it sets
+  # SSH_AUTH_SOCK, and with `wrap` first starts an interactive shell again
+  # inside `sshure wrap`, given the shell's own process id (../startup-line.nix,
+  # whose lines the integration tests run too). fish's is an `eval` of a
+  # command substitution: piped into `source`, an `exec` would start the
+  # wrapper with the pipe as its standard input.
+  startupLine = import ../startup-line.nix { inherit lib; };
+  init = shell: wrap: startupLine { inherit sshure shell wrap; };
   # The service starts before the desktop session exists, so the askpass
   # takes the display from systemd's user environment, where the session
   # puts it, each time it runs (as nixpkgs' `askPasswordWrapper` in
@@ -68,8 +68,7 @@ in
       started with a command or an rcfile, is left as it is. It goes into
       the startup files of the shells Home Manager manages
       (`programs.bash`, `programs.zsh`, `programs.fish`); a shell set up
-      outside Home Manager sources `shell/sshure.sh` or `shell/sshure.fish`
-      itself'';
+      outside Home Manager runs `sshure shell-init` itself (README)'';
 
     askpass = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
@@ -84,22 +83,71 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    # SSH_AUTH_SOCK as Home Manager's agents set it: in the shells' startup
-    # files, skipped for a forwarded agent, and in systemd's and D-Bus's
-    # activation environment (home-manager `modules/misc/ssh-auth-sock.nix`).
-    # `sshure session-socket` keeps a wrapped terminal's own socket, which
-    # the startup files run inside `sshure wrap` would otherwise replace.
-    # Another agent that sets these too (services.ssh-agent, gpg-agent's
-    # SSH support, ...) is a conflicting definition of the same options.
-    sshAuthSock = {
-      enable = true;
-      initialization = {
-        bash = ''export SSH_AUTH_SOCK="$(${sshure} session-socket)"'';
-        fish = "set -gx SSH_AUTH_SOCK (${sshure} session-socket)";
-        nushell = "$env.SSH_AUTH_SOCK = (^${sshure} session-socket)";
-      };
-      systemd.socketProviderUnit = "sshure.service";
+    # SSH_AUTH_SOCK where and when Home Manager's own option for agents
+    # sets it (home-manager `modules/misc/ssh-auth-sock.nix`, `sshAuthSock`):
+    # early in every shell's startup, and in systemd's and D-Bus's
+    # activation environment. sshure's rule keeps a forwarded agent and a
+    # wrapped terminal's own socket, so it needs none of that module's
+    # guards. Another module that sets SSH_AUTH_SOCK through it
+    # (services.ssh-agent, gpg-agent's SSH support, ...) is refused below.
+    #
+    # With `shellHook`, the line is the first sshure line each shell runs,
+    # and starts an interactive shell again inside the wrapper before its
+    # own startup (`sshure shell-init`: a login shell starts again as one,
+    # so its own login files run once, inside the wrapper, while system
+    # files and fish's conf.d, read before the line, run in both shells;
+    # one on a text console is left alone). The shell inside runs the line again, which
+    # then only sets SSH_AUTH_SOCK.
+    programs = {
+      # .profile, which bash's login shells read first through
+      # .bash_profile (home-manager `modules/programs/bash.nix`:
+      # `.bash_profile` sources .profile, then .bashrc; `profileExtra`
+      # follows only the session variables in .profile). Other shells'
+      # login shells read it too, and some display managers: the line is
+      # sh, and a login shell of another shell starts again as itself.
+      bash.profileExtra = lib.mkBefore (init "sh" cfg.shellHook);
+      # .bashrc, read by every interactive bash before its interactive
+      # setup (`bashrcExtra` precedes the `$-` check): it wraps a bash
+      # that is not a login shell, which reads no .profile.
+      bash.bashrcExtra = lib.mkIf cfg.shellHook (lib.mkBefore (init "bash" true));
+      # .zshenv, which every zsh reads first (zsh manual,
+      # "Startup/Shutdown Files"; home-manager
+      # `modules/programs/zsh/default.nix` writes `envExtra` there).
+      zsh.envExtra = lib.mkBefore (init "zsh" cfg.shellHook);
+      # config.fish runs `shellInit` before `loginShellInit` and
+      # `interactiveShellInit` (home-manager `modules/programs/fish.nix`).
+      fish.shellInit = lib.mkBefore (init "fish" cfg.shellHook);
+      nushell.extraConfig = lib.mkOrder 900 (init "nu" false);
     };
+    systemd.user.services.set-SSH_AUTH_SOCK = {
+      Unit = {
+        Description = "Sets SSH_AUTH_SOCK in the D-BUS daemon and systemd";
+        Before = [ "sshure.service" ];
+      };
+      Service = {
+        Type = "oneshot";
+        ExecStart = pkgs.writeShellScript "set-SSH_AUTH_SOCK" ''
+          ${init "sh" false}
+          ${pkgs.dbus}/bin/dbus-update-activation-environment --systemd SSH_AUTH_SOCK
+        '';
+      };
+      Install.WantedBy = [
+        "default.target"
+        "sshure.service"
+      ];
+    };
+    assertions = [
+      {
+        # The check below needs it, and it is absent before Home Manager
+        # 26.11.
+        assertion = options ? sshAuthSock.enable;
+        message = "services.sshure needs Home Manager 26.11 or later (the sshAuthSock.enable option).";
+      }
+      {
+        assertion = !(config.sshAuthSock.enable or false);
+        message = "services.sshure sets SSH_AUTH_SOCK, but another module does too (sshAuthSock.enable, set by services.ssh-agent, gpg-agent's SSH support and the like); turn that agent off.";
+      }
+    ];
     # Home Manager writes a shell's startup file only when it manages the
     # shell (home-manager `modules/programs/bash.nix`, `zsh/default.nix`,
     # `fish.nix`: their config is under `mkIf cfg.enable`).
@@ -109,13 +157,8 @@ in
           cfg.shellHook
           && !(config.programs.bash.enable || config.programs.zsh.enable || config.programs.fish.enable)
         )
-        "services.sshure.shellHook is on, but Home Manager manages none of bash, zsh and fish (programs.<shell>.enable), so no shell starts the wrapper; enable yours, or source sshure's shell hook from your own startup file.";
+        "services.sshure.shellHook is on, but Home Manager manages none of bash, zsh and fish (programs.<shell>.enable), so no shell starts the wrapper; enable yours, or run `sshure shell-init` from your own startup file.";
     home.packages = [ cfg.package ];
-    programs = lib.mkIf cfg.shellHook {
-      bash.initExtra = hook "sshure.sh";
-      zsh.initContent = hook "sshure.sh";
-      fish.interactiveShellInit = hook "sshure.fish";
-    };
     systemd.user.services.sshure = {
       Unit.Description = "sshure SSH agent";
       Service = {

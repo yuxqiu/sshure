@@ -4,8 +4,8 @@
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
     # The Rust in rust-toolchain.toml, for the package build: nixpkgs has an
-    # older one (docs/DECISIONS.md, "Dev shell with rustup and a pinned
-    # toolchain").
+    # older one (docs/DECISIONS.md, "Build, packaging, CI and
+    # release").
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -73,7 +73,16 @@
                 {
                   home.username = "demo";
                   home.homeDirectory = "/home/demo";
-                  home.stateVersion = nixpkgs.lib.trivial.release;
+                  # A fixed release, one of those home-manager
+                  # `modules/misc/version.nix` accepts, so a flake update
+                  # does not change it.
+                  home.stateVersion = "26.11";
+                  # Home Manager warns when its release and nixpkgs' differ
+                  # (home-manager `modules/home-environment.nix`,
+                  # `enableNixpkgsReleaseCheck`); the checks compare
+                  # warnings, which a flake update between releases would
+                  # otherwise change.
+                  home.enableNixpkgsReleaseCheck = false;
                   services.sshure.enable = true;
                 }
                 extra

@@ -4,9 +4,8 @@
 nix develop -c cargo test
 nix develop -c cargo clippy --all-targets -- -D warnings
 nix develop -c cargo fmt
-nix flake check --max-jobs 1   # the checks CI runs: build, tests, Clippy,
-                                # rustfmt, version checks, the Home Manager
-                                # module and its startup code (session-socket)
+nix flake check --max-jobs 1   # the checks CI runs (nix/checks.nix,
+                                # each described there)
 ```
 
 `nix develop` provides rustup with the Rust pinned in
@@ -15,7 +14,7 @@ run (`less`, `sh`, `bash`, `zsh`, `fish`, OpenSSH).
 
 ## How it fits together
 
-One binary with three subcommands, its code in a library (`src/lib.rs`):
+One binary with four subcommands, its code in a library (`src/lib.rs`):
 
 - `sshure agent` (`src/agent/`) listens at
   `$XDG_RUNTIME_DIR/sshure/agent.sock`, starts or connects to the backend
@@ -26,24 +25,33 @@ One binary with three subcommands, its code in a library (`src/lib.rs`):
   a socket for its terminal (an agent extension message) and gives it to
   the program as `SSH_AUTH_SOCK`; the agent then sends it each request
   from that socket over the connection.
-- `sshure session-socket` (`src/session_socket.rs`) prints the socket a
-  shell's startup files set as `SSH_AUTH_SOCK`; the Home Manager module
-  runs it through Home Manager's `sshAuthSock`, which places it in each
-  shell's startup files (see `docs/DECISIONS.md`, "Sessions get
-  `SSH_AUTH_SOCK` from `sshure session-socket` ...").
-- What both share: `src/agent_protocol.rs` (the SSH agent wire format
-  and message numbers), `src/socket_dir.rs` (where the sockets are) and
-  `src/terminal_protocol.rs` (registering a terminal, and the request and
-  answer). The wrapper's side of its channel is `src/wrap/channel.rs`.
+- `sshure shell-init` (`src/shell_init.rs`) prints the line a shell's
+  startup file runs: with `--wrap <shell pid>` it starts an interactive
+  shell on a terminal not wrapped yet again inside `sshure wrap`;
+  otherwise it sets `SSH_AUTH_SOCK` to the socket
+  `src/session_socket.rs` chooses.
+- `sshure session-socket` prints that socket alone, for nushell. The
+  Home Manager module writes the startup lines into each shell's startup
+  files where Home Manager's own `sshAuthSock` would (see
+  `docs/DECISIONS.md`, "Shell startup: `sshure shell-init` and
+  `sshure session-socket`").
+- The modules the integration tests use, rather than restating them,
+  are listed in `AGENTS.md` ("Layout"). The
+  wrapper's side of its channel is `src/wrap/channel.rs`.
 
-Who asks is decided by the socket a request came to: a terminal's socket
-asks its wrapper, the agent's own socket asks the desktop askpass.
+Who asks is decided by the socket a request came to and the process that
+sent it: a terminal's socket asks its wrapper about the processes the
+wrapper started, while it takes requests; every other request (the
+agent's own socket, a process that left the wrapper's tree, a wrapper
+that is gone) goes to the desktop askpass (`askpass::NoTerminal` says
+which).
 
 ## Tests
 
 The integration tests run the real thing: `sshure wrap` under a test pty
 read back through a libghostty-vt terminal (`tests/wrap.rs`, with a
-stand-in agent), and `sshure agent` in front of a real `ssh-agent` with a
+stand-in agent; the shells' startup through `sshure shell-init` in
+`tests/shell_init.rs`), and `sshure agent` in front of a real `ssh-agent` with a
 throwaway key, signing with `ssh-keygen -Y sign` (`tests/agent.rs`). Two
 ignored checks run by hand over real programs (`docs/RUNBOOK.md`).
 
@@ -51,11 +59,9 @@ ignored checks run by hand over real programs (`docs/RUNBOOK.md`).
 
 The README lists the limits users meet. These are smaller:
 
-- Shell integration marks (OSC 133) in the rows a prompt covered are gone
-  until the program redraws them.
-- If a wrapper exits just as a prompt is drawn, the shell it was started
-  from may show a few stray characters (such as `^[[?62;22c`), the
-  terminal's late answer to the wrapper's `CSI c`.
+- After a prompt drawn on the program's own screen (over a full-screen
+  program, or in a terminal without a free alternate screen), shell
+  integration marks (OSC 133) are gone until the program redraws them.
 - Under tmux, a prompt counts as drawn once tmux has it, since tmux
   answers `CSI c` itself (tmux 3.8 `input.c`, `INPUT_CSI_DA`).
 - A key added with `ssh-add -c` through sshure is added without the

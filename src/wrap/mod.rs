@@ -2,48 +2,56 @@
 //! keys through, and shows the confirmation prompts the agent asks for. It
 //! gets a socket for its terminal from the agent and gives it to the
 //! program as `SSH_AUTH_SOCK`.
-//! The decisions about the screen and typed keys live in [`session`]; this
-//! module runs the threads that move bytes, and decides how the wrapper
-//! ends: why open prompts are refused, and which exit code it returns.
+//! The decisions about the screen and typed keys live in `session`, and
+//! the threads that move bytes in `threads`; this module sets the wrapper
+//! up, runs its event loop and carries out what the session decides, and
+//! decides how the wrapper ends: why open prompts are refused, and which
+//! exit code it returns.
 
 mod channel;
 mod keys;
 mod program_agent;
 mod prompt;
+mod replies;
 mod screen;
 mod session;
 mod terminal;
+mod threads;
 mod whole_sequences;
 
-use std::collections::HashMap;
-use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::ffi::{OsStr, OsString};
+use std::io::Write;
+use std::ops::ControlFlow;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::sync::mpsc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
-use portable_pty::{Child, CommandBuilder, MasterPty, native_pty_system};
-use rustix::event::{PollFd, PollFlags};
+use portable_pty::{CommandBuilder, MasterPty, native_pty_system};
 use rustix::termios;
-use signal_hook::consts::SIGWINCH;
-use signal_hook::iterator::Signals;
 
 use crate::session_socket::SessionEnv;
-use crate::socket_dir::SocketDir;
-use crate::terminal_protocol::ShownRequest;
+use crate::socket_dir::{NoSocketDir, SocketDir};
+use crate::terminal_protocol::{self, ShownRequest, Verdict};
+use crate::wrapped_terminal::{WRAPPED_TTY_VARIABLE, WRAPPER_PID_VARIABLE, terminal_device};
 use channel::receive_requests;
 use program_agent::{ProgramAgent, agent_for_program};
+use replies::{Prompts, TerminalKind};
 use session::{Effect, RequestId, Session};
 use terminal::{RawMode, TerminalSize};
+use threads::{
+    read_program_output, read_terminal, wait_for_program, watch_signals, write_to_program,
+};
 
 enum Event {
     /// A chunk from the pty; the reader waits for an acknowledgement.
     ProgramOutput(Vec<u8>),
     Typed(Vec<u8>),
-    Resized,
+    /// The terminal's new size, read when the resize signal came.
+    Resized(TerminalSize),
     Request(RequestId, ShownRequest, UnixStream),
     /// The agent withdrew this request: its client closed its connection.
     ClientGone(RequestId),
@@ -51,33 +59,22 @@ enum Event {
     Ended(Ended),
 }
 
-/// The terminal state the repaint after a prompt restores besides the
-/// screen's contents (`screen::repaint`).
-pub use screen::EXTRAS as REPAINTED_EXTRAS;
-
-/// The variable that tells the program which terminal the wrapper runs it
-/// on (the pty's path, as `tty` prints it), so a shell can tell whether its
-/// own terminal is wrapped already (`shell/`): inside tmux, a pane is a
-/// terminal of its own, though it inherits the variable.
-pub const WRAPPED_TTY_VARIABLE: &str = "SSHURE_WRAPPED_TTY";
-
-/// The variable that names the wrapper's process alongside
-/// `WRAPPED_TTY_VARIABLE`: the terminal counts as wrapped only while that
-/// process runs. A pty's number is given out again once it is free, so a
-/// tmux pane that inherited the variables from a terminal since closed can
-/// get the same path.
-pub const WRAPPER_PID_VARIABLE: &str = "SSHURE_WRAPPER_PID";
-
-/// Bytes read from the pty at a time. Any size reads the same bytes; it
-/// only sets how many reads a burst of output takes, and how much output
-/// is held while a prompt is up (one read). No measured optimum: 64 KiB
-/// keeps the reads few for a burst and the held output small.
-const PTY_READ_SIZE: usize = 64 * 1024;
-
-/// Bytes read from the terminal at a time. Typed keys arrive a few bytes per
-/// read, so only a paste ever fills it; a longer paste arrives over several
-/// reads, which `keys::TerminalInput` tracks across reads.
-const TERMINAL_READ_SIZE: usize = 4096;
+/// The variables the program gets, set or (`None`) removed, wrapped or not:
+/// `SSH_AUTH_SOCK` set to `auth_sock`, or removed when there is no agent;
+/// and, with a terminal (`tty`), the two that mark it wrapped while this
+/// wrapper (`wrapper_pid`) runs.
+fn program_env(
+    auth_sock: Option<&OsStr>,
+    tty: Option<&OsStr>,
+    wrapper_pid: u32,
+) -> Vec<(&'static str, Option<OsString>)> {
+    let mut env = vec![("SSH_AUTH_SOCK", auth_sock.map(OsStr::to_owned))];
+    if let Some(tty) = tty {
+        env.push((WRAPPED_TTY_VARIABLE, Some(tty.to_owned())));
+        env.push((WRAPPER_PID_VARIABLE, Some(wrapper_pid.to_string().into())));
+    }
+    env
+}
 
 /// The exit code when the program cannot be started, as a shell gives a
 /// command it cannot find (POSIX.1-2017 XCU 2.8.2, "Exit Status for
@@ -89,106 +86,110 @@ const PROGRAM_NOT_STARTED: u8 = 127;
 pub fn run(command: Vec<OsString>) -> anyhow::Result<ExitCode> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    let wrapped = match wrap_terminal(command.clone(), stdin.as_fd(), stdout.as_fd()) {
-        Ok(wrapped) => wrapped,
-        Err(e) => return Err(run_unwrapped(command, e)),
+    // Read once: without it the terminal cannot be wrapped, and the
+    // unwrapped program's requests go where it says.
+    let socket_dir = SocketDir::from_env();
+    let wrapped = match &socket_dir {
+        Ok(dir) => wrap_terminal(command.clone(), stdin.as_fd(), stdout.as_fd(), dir),
+        Err(no_dir) => Err(anyhow::Error::new(no_dir.clone())),
     };
-    match wrapped.start_program() {
-        Ok(started) => serve_program(started),
-        Err(e) => {
-            eprintln!("sshure: {e:#}");
-            Ok(ExitCode::from(PROGRAM_NOT_STARTED))
-        }
+    match wrapped {
+        Ok(wrapped) => serve_program(wrapped),
+        Err(why) => Err(run_unwrapped(command, why, socket_dir.as_ref())),
     }
 }
 
 /// Runs `command` in place of the wrapper, after saying why it is not
 /// wrapped: a terminal sshure cannot wrap still gets its program (a shell
-/// started by `shell/sshure.sh` would otherwise end the session). Its SSH
-/// key requests go where `SessionEnv::unprompted_or_no_agent` says: a
-/// forwarded agent is kept, else the agent's own socket and the askpass
-/// window; with neither a usable runtime directory nor a forwarded agent,
+/// started by `sshure shell-init` would otherwise end the session). Its SSH
+/// key requests go where `SessionEnv::session_socket_or_no_agent` says: a
+/// wrapped terminal's socket already set is kept, else a forwarded agent,
+/// else the agent's own socket and the askpass window; with neither a usable runtime directory nor a forwarded agent,
 /// `SSH_AUTH_SOCK` is removed, so they fail rather than reach an agent
 /// that does not ask. `WRAPPED_TTY_VARIABLE`
-/// and `WRAPPER_PID_VARIABLE` name the terminal and the program, so the
-/// hook does not try again while it runs. Returns only if the program
+/// and `WRAPPER_PID_VARIABLE` name the terminal and the program, so
+/// `sshure shell-init` does not try again while it runs. Returns only if the program
 /// cannot be run.
-fn run_unwrapped(command: Vec<OsString>, why: anyhow::Error) -> anyhow::Error {
+fn run_unwrapped(
+    command: Vec<OsString>,
+    why: anyhow::Error,
+    socket_dir: Result<&SocketDir, &NoSocketDir>,
+) -> anyhow::Error {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::CommandExt;
     let mut program = std::process::Command::new(&command[0]);
     program.args(&command[1..]);
-    let socket_dir = SocketDir::from_env();
-    let requests_go_to = match SessionEnv::here().unprompted_or_no_agent(socket_dir.as_ref()) {
-        Ok(unprompted) => {
-            program.env("SSH_AUTH_SOCK", unprompted.socket());
-            unprompted.to_string()
-        }
-        Err(no_agent) => {
-            program.env_remove("SSH_AUTH_SOCK");
-            no_agent.to_string()
-        }
+    let session_socket = SessionEnv::here().session_socket_or_no_agent(socket_dir);
+    let requests_go_to = match &session_socket {
+        Ok(session_socket) => session_socket.to_string(),
+        Err(no_agent) => no_agent.to_string(),
     };
-    if let Ok(tty) = termios::ttyname(std::io::stdin(), Vec::new()) {
-        program.env(
-            WRAPPED_TTY_VARIABLE,
-            std::ffi::OsStr::from_bytes(tty.as_bytes()),
-        );
-        // The program takes this process's place (`exec`), so it is the
-        // one that runs while the terminal counts as tried.
-        program.env(WRAPPER_PID_VARIABLE, std::process::id().to_string());
+    let tty = termios::ttyname(std::io::stdin(), Vec::new()).ok();
+    // The program takes this process's place (`exec`), so it is the one
+    // that runs while the terminal counts as tried.
+    for (name, value) in program_env(
+        session_socket.as_ref().ok().map(|u| u.socket().as_os_str()),
+        tty.as_ref().map(|tty| OsStr::from_bytes(tty.as_bytes())),
+        std::process::id(),
+    ) {
+        match value {
+            Some(value) => program.env(name, value),
+            None => program.env_remove(name),
+        };
     }
     eprintln!(
-        "sshure: {why:#}\nsshure: running {} without prompts; its SSH key requests {requests_go_to}.",
-        command[0].to_string_lossy()
+        "{}",
+        without_prompts(
+            &why,
+            format_args!("running {} without prompts", command[0].to_string_lossy()),
+            requests_go_to,
+        )
     );
     anyhow::Error::new(program.exec()).context(format!("running {}", command[0].to_string_lossy()))
 }
 
-/// The wrapper with its program started on a pty of its own.
-struct Started<'fd> {
-    wrapper: WrapperState<'fd>,
-    pty_master: Box<dyn MasterPty + Send>,
-    child: Box<dyn Child + Send + Sync>,
+/// The notice that a program runs without prompts: why (`why`), what runs
+/// that way (`what`), and where its SSH key requests go (`requests_go_to`,
+/// the end of the sentence).
+fn without_prompts(
+    why: &anyhow::Error,
+    what: impl std::fmt::Display,
+    requests_go_to: impl std::fmt::Display,
+) -> String {
+    format!("sshure: {why:#}\nsshure: {what}; its SSH key requests {requests_go_to}.")
 }
 
 /// A terminal ready for its program: the pty, the program's command, and
-/// the wrapper's own state.
+/// what the wrapper set up for itself, kept until it ends. Everything that
+/// can fail is made here, before the program starts, so a failure runs the
+/// program unwrapped rather than hanging up one just started.
 struct Wrapped<'fd> {
-    wrapper: WrapperState<'fd>,
-    pty: portable_pty::PtyPair,
-    program: CommandBuilder,
-}
-
-/// What the wrapper set up for itself, kept from wrapping the terminal
-/// until it ends.
-struct WrapperState<'fd> {
     size: TerminalSize,
+    /// The kind of terminal, which can show a prompt.
+    terminal: TerminalKind,
     /// Keeps the terminal raw until the wrapper ends.
-    _raw: RawMode<'fd>,
-    /// The terminal's registration with the agent, if any.
-    channel: Option<UnixStream>,
+    raw: RawMode<'fd>,
+    /// The terminal's channel to the agent, if it registered. The request
+    /// thread owns it, so it stays open until the wrapper ends or reading
+    /// it fails.
+    registration: Option<UnixStream>,
     events: mpsc::Sender<Event>,
     event_rx: mpsc::Receiver<Event>,
-}
-
-impl<'fd> Wrapped<'fd> {
-    /// Starts the program on the pty; an error means it has not started.
-    fn start_program(self) -> anyhow::Result<Started<'fd>> {
-        let child = self
-            .pty
-            .slave
-            .spawn_command(self.program)
-            .context("starting the program")?;
-        // Only the program may hold the pty's other end, so that reading it
-        // ends when the program exits.
-        drop(self.pty.slave);
-        Ok(Started {
-            wrapper: self.wrapper,
-            pty_master: self.pty.master,
-            child,
-        })
-    }
+    pty: portable_pty::PtyPair,
+    /// Copies of the pty master for the threads that read the program's
+    /// output and write its input. The reader polls the pty together with
+    /// the program's exit, so it needs a descriptor, which
+    /// `try_clone_reader` does not give (it returns a boxed `Read`,
+    /// portable-pty 0.9.0 `src/lib.rs`). The writer `take_writer` gives
+    /// writes a newline and the end-of-file character into the pty when
+    /// dropped (portable-pty 0.9.0 `src/unix.rs`, `Drop for
+    /// UnixMasterWriter`), keys the person never typed.
+    program_output: std::fs::File,
+    program_input: std::fs::File,
+    /// The pipe whose writing end closes when the program exits
+    /// (`threads::wait_for_program`).
+    exit_pipe: (std::io::PipeReader, std::io::PipeWriter),
+    program: CommandBuilder,
 }
 
 /// Checks that this terminal can be wrapped and readies a pty for
@@ -198,6 +199,7 @@ fn wrap_terminal<'fd>(
     command: Vec<OsString>,
     stdin: BorrowedFd<'fd>,
     stdout: BorrowedFd<'_>,
+    socket_dir: &SocketDir,
 ) -> anyhow::Result<Wrapped<'fd>> {
     // The prompt is drawn on standard output and answered on standard input,
     // so both must be the same terminal, the one the person sees.
@@ -205,8 +207,16 @@ fn wrap_terminal<'fd>(
         termios::isatty(stdin) && termios::isatty(stdout),
         "sshure wrap needs a terminal on its standard input and output"
     );
+    let term = std::env::var_os("TERM");
+    let terminal = TerminalKind::from_term(term.as_deref()).with_context(|| {
+        format!(
+            "sshure wrap needs a TERM that can show a prompt, not {:?}",
+            term.clone().unwrap_or_default()
+        )
+    })?;
+    let device = |fd| terminal_device(fd).context("reading which terminal it is");
     ensure!(
-        rustix::fs::fstat(stdin)?.st_rdev == rustix::fs::fstat(stdout)?.st_rdev,
+        device(stdin)? == device(stdout)?,
         "sshure wrap needs the same terminal on its standard input and output"
     );
     // The wrapper reads and writes the terminal with blocking calls, and an
@@ -214,15 +224,15 @@ fn wrap_terminal<'fd>(
     // nothing typed fails at once (EAGAIN). The flag is cleared on both;
     // when they are one open terminal, they share it.
     for fd in [stdin, stdout] {
-        let flags = rustix::fs::fcntl_getfl(fd)?;
-        rustix::fs::fcntl_setfl(fd, flags - rustix::fs::OFlags::NONBLOCK)?;
+        let flags = rustix::fs::fcntl_getfl(fd).context("reading the terminal's flags")?;
+        rustix::fs::fcntl_setfl(fd, flags - rustix::fs::OFlags::NONBLOCK)
+            .context("making the terminal blocking")?;
     }
     // Watched before the size is read, so a resize from here on is not lost.
     let (events, event_rx) = mpsc::channel();
     watch_signals(events.clone())?;
     let size = TerminalSize::read(stdin)?
         .context("the terminal reports a size of zero rows or columns")?;
-    let socket_dir = SocketDir::from_env()?;
 
     let pty = native_pty_system()
         .openpty(size.pty())
@@ -235,48 +245,60 @@ fn wrap_terminal<'fd>(
     termios::tcsetattr(
         master,
         termios::OptionalActions::Now,
-        &termios::tcgetattr(stdin)?,
+        &termios::tcgetattr(stdin).context("reading the terminal's settings")?,
     )
     .context("giving the pty the terminal's settings")?;
     let mut builder = CommandBuilder::from_argv(command);
     // portable-pty starts the program in $HOME unless told otherwise
     // (portable-pty 0.9.0 `src/cmdbuilder.rs`, `as_command`).
     builder.cwd(std::env::current_dir().context("reading the current directory")?);
-    builder.env(
-        WRAPPED_TTY_VARIABLE,
-        pty.master
-            .tty_name()
-            .context("the pty has no name to give the program")?,
-    );
-    builder.env(WRAPPER_PID_VARIABLE, std::process::id().to_string());
+    let tty = pty
+        .master
+        .tty_name()
+        .context("the pty has no name to give the program")?;
     // Raw input before registering, which can wait for the agent, so no key
     // typed meanwhile is echoed past the screen model or acts as a signal
     // on the wrapper; the guard restores the terminal on every way out.
-    let raw = RawMode::enter_input(stdin)?;
-    // Registered after the checks that can fail before the program starts,
-    // since such a failure runs the program unwrapped, which says where its
-    // requests go too.
-    let channel = match agent_for_program(&socket_dir) {
-        ProgramAgent::Terminal { channel, socket } => {
-            builder.env("SSH_AUTH_SOCK", socket);
-            Some(channel)
-        }
-        ProgramAgent::Unprompted(unprompted) => {
-            builder.env("SSH_AUTH_SOCK", unprompted.socket());
-            None
-        }
+    let raw = RawMode::enter_input(stdin).context("putting the terminal in raw mode")?;
+    let master_copy = || {
+        rustix::io::fcntl_dupfd_cloexec(master, 0)
+            .map(std::fs::File::from)
+            .context("copying the pty master")
     };
+    let program_output = master_copy()?;
+    let program_input = master_copy()?;
+    let exit_pipe = std::io::pipe().context("creating a pipe for the program's exit")?;
+    // Registered after the other checks that can fail before the program
+    // starts, since such a failure runs the program unwrapped, which says
+    // where its requests go too.
+    let (registration, auth_sock) = match agent_for_program(socket_dir) {
+        ProgramAgent::Terminal { channel, socket } => (Some(channel), socket),
+        ProgramAgent::SessionSocket(session_socket) => (None, session_socket.socket().to_owned()),
+    };
+    for (name, value) in program_env(
+        Some(auth_sock.as_os_str()),
+        Some(tty.as_os_str()),
+        std::process::id(),
+    ) {
+        match value {
+            Some(value) => builder.env(name, value),
+            None => builder.env_remove(name),
+        }
+    }
     // Raw output once any notice is printed, before the program's output.
-    raw.enter_output()?;
+    raw.enter_output()
+        .context("putting the terminal's output in raw mode")?;
     Ok(Wrapped {
-        wrapper: WrapperState {
-            size,
-            _raw: raw,
-            channel,
-            events,
-            event_rx,
-        },
+        size,
+        terminal,
+        raw,
+        registration,
+        events,
+        event_rx,
         pty,
+        program_output,
+        program_input,
+        exit_pipe,
         program: builder,
     })
 }
@@ -290,55 +312,72 @@ fn master_fd(master: &dyn MasterPty) -> anyhow::Result<BorrowedFd<'_>> {
     Ok(unsafe { BorrowedFd::borrow_raw(fd) })
 }
 
-/// Serves the started program until it or the terminal is gone.
-fn serve_program(started: Started) -> anyhow::Result<ExitCode> {
-    let Started {
-        wrapper:
-            WrapperState {
-                size,
-                _raw,
-                channel,
-                events,
-                event_rx,
-            },
-        pty_master,
-        child,
-    } = started;
-    let master = master_fd(&*pty_master)?;
-    let program_exit = wait_for_program(child)?;
-    // The reader polls the pty together with the program's exit, so it
-    // needs a descriptor, which `try_clone_reader` does not give (it
-    // returns a boxed `Read`, portable-pty 0.9.0 `src/lib.rs`); it gets
-    // its own copy. So does the writer: the one `take_writer` gives writes
-    // a newline and the end-of-file character into the pty when dropped
-    // (portable-pty 0.9.0 `src/unix.rs`, `Drop for UnixMasterWriter`),
-    // keys the person never typed.
-    let output_ack = read_program_output(
-        std::fs::File::from(rustix::io::fcntl_dupfd_cloexec(master, 0)?),
-        program_exit.exited,
-        events.clone(),
-    );
+/// Starts the program and serves it until it or the terminal is gone. A
+/// program that cannot be started is reported, after the terminal is
+/// back to normal so the message ends its lines, with
+/// `PROGRAM_NOT_STARTED`.
+fn serve_program(wrapped: Wrapped) -> anyhow::Result<ExitCode> {
+    let Wrapped {
+        size,
+        terminal,
+        raw,
+        registration,
+        events,
+        event_rx,
+        pty,
+        program_output,
+        program_input,
+        exit_pipe,
+        program,
+    } = wrapped;
+    let child = match pty.slave.spawn_command(program) {
+        Ok(child) => child,
+        Err(e) => {
+            drop(raw);
+            eprintln!("sshure: {:#}", e.context("starting the program"));
+            return Ok(ExitCode::from(PROGRAM_NOT_STARTED));
+        }
+    };
+    // Only the program may hold the pty's other end, so that reading it
+    // ends when the program exits.
+    drop(pty.slave);
+    let pty_master = pty.master;
+    let program_exit = wait_for_program(child, exit_pipe);
+    let output_ack = read_program_output(program_output, program_exit.exited, events.clone());
     let mut io = Io {
         stdout: std::io::stdout().lock(),
-        to_program: write_to_program(std::fs::File::from(rustix::io::fcntl_dupfd_cloexec(
-            master, 0,
-        )?)),
+        to_program: write_to_program(program_input),
         output_ack,
-        open_requests: HashMap::new(),
     };
     read_terminal(events.clone());
-    if let Some(channel) = &channel {
-        let channel = channel.try_clone()?;
-        thread::spawn(move || receive_requests(channel, events));
-    }
-
-    let mut session = Session::new(size.rows, size.cols);
-    let ended = serve(&mut session, &mut io, event_rx, &*pty_master).unwrap_or_else(Ended::Failed);
+    // Prompts go up only in a terminal registered with the agent.
+    let prompts = match registration {
+        Some(channel) => {
+            thread::spawn(move || receive_requests(channel, events));
+            Prompts::Shown(terminal)
+        }
+        None => Prompts::Never,
+    };
+    let (mut session, start) = Session::start(size.rows, size.cols, prompts);
+    io.carry_out(start)?;
+    let ended = serve(&mut session, &mut io, &event_rx, &*pty_master).unwrap_or_else(Ended::Failed);
     // Every way out refuses what is still open, with the reason, and leaves
     // the screen as the program drew it.
-    io.carry_out_while_ending(session.end(&ended.refusal_reason()));
+    let reason = ended.refusal_reason();
+    io.carry_out_while_ending(session.end(&reason));
     if ended.program_still_runs() {
         io.carry_out_while_ending(vec![session.release_from_program()]);
+    }
+    if ended.terminal_still_there() {
+        let ran_out = wait_for_due_replies(&mut session, &mut io, &event_rx, &reason);
+        // Out of raw mode first, so the warning ends its line.
+        drop(raw);
+        if ran_out {
+            eprintln!(
+                "sshure: the terminal did not answer within {DUE_REPLY_WAIT:?}; \
+                 its answer may show up as typed text"
+            );
+        }
     }
     match ended {
         Ended::ProgramExited => {
@@ -397,43 +436,117 @@ impl Ended {
             Ended::TerminalGone | Ended::Stopped(_) | Ended::Failed(_) => true,
         }
     }
+
+    /// Whether the terminal may still be read, so replies it owes can be
+    /// waited for (`wait_for_due_replies`) rather than left to the next
+    /// program reading it. A failure in reading the terminal itself leaves
+    /// nothing to read, and the wait ends at its bound.
+    fn terminal_still_there(&self) -> bool {
+        match self {
+            Ended::TerminalGone => false,
+            Ended::ProgramExited | Ended::Stopped(_) | Ended::Failed(_) => true,
+        }
+    }
+}
+
+/// How long an ending wrapper waits for replies the terminal still owes
+/// (`Session::reply_due`). The wait comes only when the program ends
+/// within one round trip of a query; the usual exit has every reply
+/// already. No project measured a bound: fish 4.9.3 waits up to 10 s for
+/// its DA1 reply (`src/input/decode.rs`, `LONG_READ_TIMEOUT`), after 2 s
+/// proved too short over SSH (fish-shell issues 11841 and 12571).
+const DUE_REPLY_WAIT: Duration = Duration::from_secs(10);
+
+/// Reads the terminal on after the wrapper has ended, while it still owes
+/// replies, so they are not left for the next program reading it (the
+/// parent shell, which would show them as typed text). It stops at the
+/// last reply, when the terminal goes or a stop signal comes, or after
+/// `DUE_REPLY_WAIT`; true then, for the caller to warn once the terminal
+/// is out of raw mode. Events are handled as `Phase::Ending` says.
+#[must_use = "a wait that ran out is to be reported"]
+fn wait_for_due_replies(
+    session: &mut Session<UnixStream>,
+    io: &mut Io,
+    events: &mpsc::Receiver<Event>,
+    reason: &str,
+) -> bool {
+    let deadline = Instant::now() + DUE_REPLY_WAIT;
+    let phase = Phase::Ending { reason };
+    while session.reply_due() {
+        match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(event) => match handle(session, phase, event) {
+                ControlFlow::Continue(effects) => io.carry_out_while_ending(effects),
+                ControlFlow::Break(_) => return false,
+            },
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            Err(mpsc::RecvTimeoutError::Timeout) => return true,
+        }
+    }
+    false
 }
 
 /// Hands each event to the session and carries out what it returns, until
-/// the program or the terminal is gone.
+/// the program or the terminal is gone. A resize reaches the pty before
+/// the session lays the screen out again.
 fn serve(
-    session: &mut Session,
+    session: &mut Session<UnixStream>,
     io: &mut Io,
-    events: mpsc::Receiver<Event>,
+    events: &mpsc::Receiver<Event>,
     master: &dyn MasterPty,
 ) -> anyhow::Result<Ended> {
-    let stdin = std::io::stdin();
     for event in events {
-        let effects = match event {
-            Event::ProgramOutput(bytes) => session.program_output(bytes),
-            Event::Typed(keys) => session.typed(keys),
-            Event::Request(id, request, stream) => {
-                io.open_requests.insert(id, stream);
-                session.request(id, request)
-            }
-            Event::ClientGone(id) => {
-                io.open_requests.remove(&id);
-                session.client_gone(id)
-            }
-            Event::Resized => match TerminalSize::read(stdin.as_fd())? {
-                Some(size) => {
-                    master.resize(size.pty())?;
-                    session.resize(size.rows, size.cols)
-                }
-                // Nothing can be drawn on a terminal with no rows or columns;
-                // keep the last real size until it has one again.
-                None => Vec::new(),
-            },
-            Event::Ended(ended) => return Ok(ended),
-        };
-        io.carry_out(effects)?;
+        if let Event::Resized(size) = &event {
+            master.resize(size.pty())?;
+        }
+        match handle(session, Phase::Serving, event) {
+            ControlFlow::Continue(effects) => io.carry_out(effects)?,
+            ControlFlow::Break(ended) => return Ok(ended),
+        }
     }
     bail!("every event source stopped before the program exited")
+}
+
+/// What the wrapper is doing when an event comes.
+#[derive(Clone, Copy)]
+enum Phase<'a> {
+    /// Serving the program: the session decides.
+    Serving,
+    /// The wrapper has ended, for `reason`, and reads the replies the
+    /// terminal still owes: keys typed meanwhile are dropped, and requests
+    /// that come are refused for `reason`.
+    Ending { reason: &'a str },
+}
+
+/// Handles one event as `phase` says: every event is matched here once for
+/// both phases. Returns what to carry out, or how the wrapper ends when the
+/// event says so. It does no I/O.
+fn handle(
+    session: &mut Session<UnixStream>,
+    phase: Phase,
+    event: Event,
+) -> ControlFlow<Ended, Vec<Effect<UnixStream>>> {
+    ControlFlow::Continue(match (event, phase) {
+        (Event::Ended(ended), _) => return ControlFlow::Break(ended),
+        (Event::ProgramOutput(bytes), Phase::Serving) => session.program_output(bytes),
+        (Event::Typed(keys), Phase::Serving) => session.typed(keys),
+        (Event::Typed(keys), Phase::Ending { .. }) => {
+            session.typed_after_end(&keys);
+            Vec::new()
+        }
+        (Event::Request(id, request, stream), Phase::Serving) => {
+            session.request(id, request, stream)
+        }
+        (Event::Request(_, _, stream), Phase::Ending { reason }) => {
+            vec![Effect::Reply(stream, Verdict::Refuse(reason.to_owned()))]
+        }
+        (Event::ClientGone(id), Phase::Serving) => session.client_gone(id),
+        (Event::Resized(size), Phase::Serving) => session.resize(size.rows, size.cols),
+        // The program is gone: nothing else needs an answer.
+        (
+            Event::ProgramOutput(_) | Event::Resized(_) | Event::ClientGone(_),
+            Phase::Ending { .. },
+        ) => Vec::new(),
+    })
 }
 
 /// Where the session's effects go.
@@ -441,11 +554,10 @@ struct Io {
     stdout: std::io::StdoutLock<'static>,
     to_program: mpsc::Sender<Vec<u8>>,
     output_ack: mpsc::Sender<()>,
-    open_requests: HashMap<RequestId, UnixStream>,
 }
 
 impl Io {
-    fn carry_out(&mut self, effects: Vec<Effect>) -> anyhow::Result<()> {
+    fn carry_out(&mut self, effects: Vec<Effect<UnixStream>>) -> anyhow::Result<()> {
         effects
             .into_iter()
             .try_for_each(|effect| self.carry_out_one(effect))
@@ -453,13 +565,13 @@ impl Io {
 
     /// As `carry_out`, but going on past a failed effect: the wrapper is
     /// ending, and every client still gets its answer.
-    fn carry_out_while_ending(&mut self, effects: Vec<Effect>) {
+    fn carry_out_while_ending(&mut self, effects: Vec<Effect<UnixStream>>) {
         for effect in effects {
             let _ = self.carry_out_one(effect);
         }
     }
 
-    fn carry_out_one(&mut self, effect: Effect) -> anyhow::Result<()> {
+    fn carry_out_one(&mut self, effect: Effect<UnixStream>) -> anyhow::Result<()> {
         match effect {
             Effect::ToTerminal(bytes) => {
                 self.stdout.write_all(&bytes)?;
@@ -474,234 +586,72 @@ impl Io {
             Effect::ResumeOutput => {
                 let _ = self.output_ack.send(());
             }
-            Effect::Reply(id, verdict) => {
-                let mut stream = self
-                    .open_requests
-                    .remove(&id)
-                    .expect("every request id comes from an open request");
-                // A client that gave up gets no answer; nothing to do.
-                let _ = stream.write_all(verdict.encode().as_bytes());
-                // Shut down rather than drop: the hangup watcher holds a
-                // clone, which would keep the client from seeing the end.
-                let _ = stream.shutdown(std::net::Shutdown::Both);
+            Effect::Reply(mut stream, verdict) => {
+                terminal_protocol::answer(&mut stream, &verdict);
             }
         }
         Ok(())
     }
 }
 
-/// The program's exit: `exited` becomes readable (its writing end closes)
-/// when the program exits, and `status` then gives how.
-struct ProgramExit {
-    exited: std::io::PipeReader,
-    status: mpsc::Receiver<std::io::Result<portable_pty::ExitStatus>>,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal_protocol::tests::made_up_request;
+    use std::num::NonZeroU16;
 
-fn wait_for_program(mut child: Box<dyn Child + Send + Sync>) -> anyhow::Result<ProgramExit> {
-    let (exited, exited_writer) = std::io::pipe().context("creating a pipe")?;
-    let (status_tx, status) = mpsc::channel();
-    thread::spawn(move || {
-        let result = child.wait();
-        drop(exited_writer);
-        let _ = status_tx.send(result);
-    });
-    Ok(ProgramExit { exited, status })
-}
-
-/// What one read from the terminal or the pty gave.
-enum Chunk {
-    /// This many bytes.
-    Data(usize),
-    /// The other side is closed.
-    Closed,
-    Failed(std::io::Error),
-}
-
-/// Reads once, retrying EINTR. Both end of file and EIO mean the other side
-/// hung up: a pty master reads EIO once every holder of the program's side
-/// has closed it, and a terminal that was hung up reads end of file (Linux
-/// 6.18 `drivers/tty/n_tty.c`, `n_tty_read`: `TTY_OTHER_CLOSED` and
-/// `tty_hung_up_p`).
-fn read_chunk(reader: &mut impl Read, buf: &mut [u8]) -> Chunk {
-    loop {
-        match reader.read(buf) {
-            Ok(0) => return Chunk::Closed,
-            Ok(n) => return Chunk::Data(n),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) if e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) => {
-                return Chunk::Closed;
-            }
-            Err(e) => return Chunk::Failed(e),
-        }
+    #[test]
+    fn the_program_gets_the_agent_and_with_a_terminal_the_wrapped_marks() {
+        let some = |s: &str| Some(OsString::from(s));
+        assert_eq!(
+            program_env(
+                Some(OsStr::new("/made-up/agent.sock")),
+                Some(OsStr::new("/dev/pts/7")),
+                42
+            ),
+            [
+                ("SSH_AUTH_SOCK", some("/made-up/agent.sock")),
+                (WRAPPED_TTY_VARIABLE, some("/dev/pts/7")),
+                (WRAPPER_PID_VARIABLE, some("42")),
+            ]
+        );
+        // No agent and no terminal: the variable is removed, and nothing
+        // marks a terminal as wrapped.
+        assert_eq!(program_env(None, None, 42), [("SSH_AUTH_SOCK", None)]);
     }
-}
 
-/// Reads the program's output, one chunk at a time: the next read waits
-/// for an acknowledgement on the returned sender (`Effect::ResumeOutput`).
-/// Sends `Ended::ProgramExited` once the program has exited and what it
-/// wrote has been read, even if a process it left behind (a background
-/// job) still holds the pty, once that process stops writing (a job that
-/// keeps writing keeps the wrapper running: DECISIONS, "Fixes from review
-/// round 4"), or the error if reading fails.
-fn read_program_output(
-    master: std::fs::File,
-    program_exited: std::io::PipeReader,
-    events: mpsc::Sender<Event>,
-) -> mpsc::Sender<()> {
-    let (output_ack, output_ack_rx) = mpsc::channel::<()>();
-    thread::spawn(move || {
-        let mut reader = PtyReader {
-            master,
-            buf: vec![0; PTY_READ_SIZE],
-            events,
-            output_ack: output_ack_rx,
+    const ENDING: Phase = Phase::Ending {
+        reason: "the program exited",
+    };
+
+    fn session() -> Session<UnixStream> {
+        let size = |n| NonZeroU16::new(n).unwrap();
+        Session::start(size(24), size(80), Prompts::Never).0
+    }
+
+    #[test]
+    fn an_ending_wrapper_refuses_a_request_for_its_reason() {
+        let mut session = session();
+        let (stream, _client) = UnixStream::pair().unwrap();
+        let request = made_up_request("demo@laptop", Vec::new()).shown();
+        let ControlFlow::Continue(effects) =
+            handle(&mut session, ENDING, Event::Request(7, request, stream))
+        else {
+            panic!("an ending wrapper goes on reading replies");
         };
-        let ended = match reader.read_until_exit(&program_exited) {
-            Ok(()) => Ended::ProgramExited,
-            Err(ReaderStop::WrapperGone) => return,
-            Err(ReaderStop::Failed(e)) => Ended::failed(e, "reading the program's output"),
-        };
-        let _ = reader.events.send(Event::Ended(ended));
-    });
-    output_ack
-}
-
-/// The pty reader's side of passing on the program's output.
-struct PtyReader {
-    master: std::fs::File,
-    buf: Vec<u8>,
-    events: mpsc::Sender<Event>,
-    output_ack: mpsc::Receiver<()>,
-}
-
-/// What one read from the pty did.
-enum PtyRead {
-    Passed,
-    /// The pty's other side is closed.
-    Closed,
-}
-
-/// Why the pty reader stops before the program's exit.
-enum ReaderStop {
-    /// The wrapper is no longer listening.
-    WrapperGone,
-    Failed(std::io::Error),
-}
-
-impl From<std::io::Error> for ReaderStop {
-    fn from(error: std::io::Error) -> Self {
-        ReaderStop::Failed(error)
-    }
-}
-
-impl PtyReader {
-    /// Reads once and passes the chunk on, waiting for its acknowledgement.
-    fn pass_on(&mut self) -> Result<PtyRead, ReaderStop> {
-        match read_chunk(&mut self.master, &mut self.buf) {
-            Chunk::Data(n) => {
-                let output = Event::ProgramOutput(self.buf[..n].to_vec());
-                if self.events.send(output).is_ok() && self.output_ack.recv().is_ok() {
-                    Ok(PtyRead::Passed)
-                } else {
-                    Err(ReaderStop::WrapperGone)
-                }
-            }
-            Chunk::Closed => Ok(PtyRead::Closed),
-            Chunk::Failed(e) => Err(ReaderStop::Failed(e)),
-        }
+        assert!(
+            matches!(effects.as_slice(), [Effect::Reply(_, Verdict::Refuse(reason))]
+                if reason == "the program exited"),
+            "{effects:?}"
+        );
     }
 
-    /// Passes on the program's output until the program has exited and
-    /// what it wrote is read.
-    fn read_until_exit(&mut self, program_exited: &std::io::PipeReader) -> Result<(), ReaderStop> {
-        let mut pty_open = true;
-        loop {
-            let mut fds = [
-                PollFd::new(program_exited, PollFlags::IN),
-                PollFd::new(&self.master, PollFlags::IN),
-            ];
-            // Once the pty is closed only the program's exit is waited for.
-            let watched = if pty_open {
-                &mut fds[..]
-            } else {
-                &mut fds[..1]
-            };
-            crate::poll::poll_retrying(watched, crate::poll::Wait::Forever)
-                .map_err(std::io::Error::from)?;
-            let exited = !fds[0].revents().is_empty();
-            let pty_readable = pty_open && !fds[1].revents().is_empty();
-            if pty_readable {
-                match self.pass_on()? {
-                    PtyRead::Passed => continue,
-                    PtyRead::Closed => pty_open = false,
-                }
-            }
-            if !exited {
-                continue;
-            }
-            // The program has exited. What it wrote before is readable now:
-            // polling the pty first moves any input still on its way into
-            // the buffer (Linux 6.18 `drivers/tty/n_tty.c`, `n_tty_poll`
-            // calls `tty_buffer_flush_work`).
-            while pty_open {
-                let mut fds = [PollFd::new(&self.master, PollFlags::IN)];
-                let ready = crate::poll::poll_retrying(&mut fds, crate::poll::Wait::Now)
-                    .map_err(std::io::Error::from)?;
-                pty_open = ready > 0 && matches!(self.pass_on()?, PtyRead::Passed);
-            }
-            return Ok(());
-        }
+    #[test]
+    fn an_ending_wrapper_stops_waiting_when_the_terminal_is_gone() {
+        let mut session = session();
+        assert!(matches!(
+            handle(&mut session, ENDING, Event::Ended(Ended::TerminalGone)),
+            ControlFlow::Break(Ended::TerminalGone)
+        ));
     }
-}
-
-/// Writes to the program's input on its own thread, so that a program not
-/// reading its input cannot stop the wrapper from answering requests.
-fn write_to_program(mut writer: std::fs::File) -> mpsc::Sender<Vec<u8>> {
-    let (to_program, to_program_rx) = mpsc::channel::<Vec<u8>>();
-    thread::spawn(move || {
-        for bytes in to_program_rx {
-            if writer.write_all(&bytes).is_err() {
-                return;
-            }
-        }
-    });
-    to_program
-}
-
-/// Reads what is typed or pasted at the terminal.
-fn read_terminal(events: mpsc::Sender<Event>) {
-    thread::spawn(move || {
-        let mut stdin = std::io::stdin().lock();
-        let mut buf = vec![0; TERMINAL_READ_SIZE];
-        loop {
-            let event = match read_chunk(&mut stdin, &mut buf) {
-                Chunk::Data(n) => Event::Typed(buf[..n].to_vec()),
-                Chunk::Closed => Event::Ended(Ended::TerminalGone),
-                Chunk::Failed(e) => Event::Ended(Ended::failed(e, "reading the terminal")),
-            };
-            let last = matches!(event, Event::Ended(_));
-            if events.send(event).is_err() || last {
-                return;
-            }
-        }
-    });
-}
-
-/// Turns SIGWINCH into `Event::Resized`, and `STOP_SIGNALS` into
-/// `Ended::Stopped`, so the wrapper restores the terminal before it ends.
-fn watch_signals(events: mpsc::Sender<Event>) -> anyhow::Result<()> {
-    let mut signals = Signals::new(crate::STOP_SIGNALS.into_iter().chain([SIGWINCH]))?;
-    thread::spawn(move || {
-        for signal in signals.forever() {
-            let event = if signal == SIGWINCH {
-                Event::Resized
-            } else {
-                Event::Ended(Ended::Stopped(signal))
-            };
-            if events.send(event).is_err() {
-                return;
-            }
-        }
-    });
-    Ok(())
 }

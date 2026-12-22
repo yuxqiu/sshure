@@ -3,13 +3,13 @@
 
 use std::ffi::OsString;
 use std::io::{BufRead, Read};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 
 use sshure::socket_dir::SocketDir;
 
-use super::{Wrapped, wait_for_exit};
+use super::{Wrapped, runtime_dir, runtime_dir_path, wait_for_exit};
 
 pub const COMMENT: &str = "demo@laptop";
 
@@ -34,7 +34,7 @@ pub fn sign_request(key_blob: &[u8], data: &[u8]) -> Vec<u8> {
 
 /// How `child` exited, waiting up to `DEADLINE` for it.
 pub fn wait_with_deadline(child: &mut Child, what: &str) -> ExitStatus {
-    wait_for_exit(what, || child.try_wait().unwrap())
+    wait_for_exit(what, || child.try_wait().unwrap(), String::new)
 }
 
 pub fn run(command: &mut Command, what: &str) -> String {
@@ -55,10 +55,7 @@ pub fn run(command: &mut Command, what: &str) -> String {
 /// throwaway key, `key`.
 pub fn dir_with_key() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(dir.path().join("runtime"))
-        .unwrap();
+    runtime_dir(dir.path());
     run(
         Command::new("ssh-keygen")
             .args(["-q", "-t", "ed25519", "-N", "", "-C", COMMENT, "-f"])
@@ -83,6 +80,9 @@ pub fn ssh_add(dir: &Path, socket: &Path, args: &[&str]) -> String {
     )
 }
 
+/// The backend `ssh-agent`'s socket, in the test's directory.
+const BACKEND_SOCKET: &str = "backend.sock";
+
 /// A real `ssh-agent` holding a throwaway key, and `sshure agent` in front
 /// of it, all in one temporary directory.
 pub struct Agents {
@@ -98,7 +98,7 @@ impl Agents {
         let dir = dir_with_key();
         std::fs::write(dir.path().join("sign.sh"), SIGN_SCRIPT).unwrap();
 
-        let backend = dir.path().join("backend.sock");
+        let backend = dir.path().join(BACKEND_SOCKET);
         let mut ssh_agent = Command::new("ssh-agent")
             .arg("-D")
             .arg("-a")
@@ -127,7 +127,7 @@ impl Agents {
         assert_eq!(
             announced,
             format!(
-                "SSH_AUTH_SOCK={}; export SSH_AUTH_SOCK;\n",
+                "SSH_AUTH_SOCK='{}'; export SSH_AUTH_SOCK;\n",
                 agents.agent_socket().display()
             ),
             "{}",
@@ -141,7 +141,12 @@ impl Agents {
     }
 
     pub fn runtime_dir(&self) -> PathBuf {
-        self.path("runtime")
+        runtime_dir_path(self.dir.path())
+    }
+
+    /// The backend `ssh-agent`'s socket.
+    pub fn backend_socket(&self) -> PathBuf {
+        self.path(BACKEND_SOCKET)
     }
 
     /// The agent's own socket, used outside wrapped terminals.
@@ -151,7 +156,7 @@ impl Agents {
 
     /// What `sshure agent` wrote to its standard error.
     pub fn log(&self) -> String {
-        std::fs::read_to_string(self.path("sshure.log")).unwrap()
+        log(self.dir.path())
     }
 
     /// Runs `ssh-add <args>` in the directory against the agent at `socket`.
@@ -161,7 +166,7 @@ impl Agents {
 
     /// Adds the key straight to `ssh-agent`, without constraints.
     pub fn add_key_to_backend(&self) {
-        self.ssh_add(&self.path("backend.sock"), &["key"]);
+        self.ssh_add(&self.backend_socket(), &["key"]);
     }
 
     /// The key's fingerprint as `ssh-keygen -l` prints it.
@@ -267,17 +272,28 @@ impl Drop for Agents {
     }
 }
 
+/// Where `start_sshure` puts the agent's standard error in `dir`.
+fn log_path(dir: &Path) -> PathBuf {
+    dir.join("sshure.log")
+}
+
+/// What the agent `start_sshure` started in `dir` wrote to its standard
+/// error.
+pub fn log(dir: &Path) -> String {
+    std::fs::read_to_string(log_path(dir)).unwrap()
+}
+
 /// Starts `sshure agent <args>` in `dir`, with its runtime directory there,
 /// `env` added to an otherwise empty environment, its standard error in
 /// `sshure.log` and its standard output piped.
 pub fn start_sshure(dir: &Path, args: &[&std::ffi::OsStr], env: &[(&str, &Path)]) -> Child {
-    let log = std::fs::File::create(dir.join("sshure.log")).unwrap();
+    let log = std::fs::File::create(log_path(dir)).unwrap();
     Command::new(env!("CARGO_BIN_EXE_sshure"))
         .arg("agent")
         .args(args)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
-        .env("XDG_RUNTIME_DIR", dir.join("runtime"))
+        .env("XDG_RUNTIME_DIR", runtime_dir_path(dir))
         .envs(env.iter().copied())
         .stdout(Stdio::piped())
         .stderr(log)

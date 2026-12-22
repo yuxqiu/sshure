@@ -13,11 +13,11 @@ use std::thread;
 
 mod common;
 use common::agents::*;
-use common::{DEADLINE, Screen, agent_exchange, wait_for};
+use common::{DEADLINE, Screen, agent_exchange, runtime_dir_path, wait_for};
 use sshure::agent_protocol::{
-    self, SSH_AGENT_FAILURE, SSH_AGENT_SUCCESS, SSH_AGENTC_EXTENSION, SSH2_AGENT_IDENTITIES_ANSWER,
-    SSH2_AGENT_SIGN_RESPONSE, SSH2_AGENTC_REMOVE_ALL_IDENTITIES, SSH2_AGENTC_REQUEST_IDENTITIES,
-    ssh_string,
+    self, SSH_AGENT_FAILURE, SSH_AGENT_SUCCESS, SSH_AGENTC_EXTENSION,
+    SSH_AGENTC_REMOVE_ALL_RSA_IDENTITIES, SSH2_AGENT_IDENTITIES_ANSWER, SSH2_AGENT_SIGN_RESPONSE,
+    SSH2_AGENTC_REMOVE_ALL_IDENTITIES, SSH2_AGENTC_REQUEST_IDENTITIES, ssh_string,
 };
 use sshure::socket_dir::SocketDir;
 use sshure::terminal_protocol;
@@ -142,10 +142,10 @@ fn a_request_through_a_forwarded_agent_names_the_host_it_came_from() {
             .arg(agents.path("host_key")),
         "ssh-keygen making the host key",
     );
-    agents.ssh_add(&agents.path("backend.sock"), &["host_key"]);
+    agents.ssh_add(&agents.backend_socket(), &["host_key"]);
     let host_key = agents.public_key_blob("host_key.pub");
     let session_id = b"made-up session id";
-    let mut backend = std::os::unix::net::UnixStream::connect(agents.path("backend.sock")).unwrap();
+    let mut backend = std::os::unix::net::UnixStream::connect(agents.backend_socket()).unwrap();
     let signed = agent_exchange(&mut backend, &sign_request(&host_key, session_id));
     assert_eq!(signed[0], SSH2_AGENT_SIGN_RESPONSE);
     // The reply holds the signature as one string, which goes on as it is.
@@ -183,7 +183,10 @@ fn without_a_wrapper_or_ssh_askpass_signing_is_refused() {
     assert!(!agents.sign_and_wait("data.txt").success());
     assert!(!agents.signed("data.txt"));
     let log = agents.log();
-    assert!(log.contains("SSH_ASKPASS is not set"), "{log}");
+    assert!(
+        log.contains("the client came to the agent's own socket, and SSH_ASKPASS is not set"),
+        "{log}"
+    );
 }
 
 #[test]
@@ -335,14 +338,14 @@ fn certificates_of_every_key_type_are_added_with_confirm_through_sshure() {
         // the constraint, so a wrong field count refuses the add.
         agents.ssh_add(&agents.agent_socket(), &["-c", &name]);
     }
-    let listed = agents.ssh_add(&agents.path("backend.sock"), &["-L"]);
+    let listed = agents.ssh_add(&agents.backend_socket(), &["-L"]);
     for (_, _, certificate) in key_types {
         assert!(listed.contains(certificate), "{certificate}: {listed}");
     }
 }
 
 #[test]
-fn a_remove_all_answer_covers_only_the_next_remove_all() {
+fn every_remove_all_is_asked_and_the_protocol_1_one_is_refused() {
     let askpass = tempfile::tempdir().unwrap();
     let script = write_askpass(askpass.path());
     let agents = Agents::start(&[], &[("SSH_ASKPASS", &script)]);
@@ -350,52 +353,33 @@ fn a_remove_all_answer_covers_only_the_next_remove_all() {
     let answer = |status: &str| std::fs::write(askpass.path().join("askpass.answer"), status);
     // One connection, messages written by hand.
     const REMOVE_ALL: u8 = SSH2_AGENTC_REMOVE_ALL_IDENTITIES;
-    const LIST: u8 = SSH2_AGENTC_REQUEST_IDENTITIES;
     let mut agent = std::os::unix::net::UnixStream::connect(agents.agent_socket()).unwrap();
     let mut exchange = |message_type: u8| agent_exchange(&mut agent, &[message_type])[0];
+    // Allowed at the prompt, but never asked: the backend keeps its key.
     answer("0").unwrap();
-    assert_eq!(exchange(REMOVE_ALL), SSH_AGENT_SUCCESS);
-    answer("1").unwrap();
-    assert_eq!(exchange(LIST), SSH2_AGENT_IDENTITIES_ANSWER);
     assert_eq!(
-        exchange(REMOVE_ALL),
-        SSH_AGENT_FAILURE,
-        "asked again, and refused"
+        exchange(SSH_AGENTC_REMOVE_ALL_RSA_IDENTITIES),
+        SSH_AGENT_FAILURE
     );
-    // An answer covers one remove-all after it, not a run of them.
-    answer("0").unwrap();
-    assert_eq!(exchange(LIST), SSH2_AGENT_IDENTITIES_ANSWER);
-    assert_eq!(
-        exchange(REMOVE_ALL),
-        SSH_AGENT_SUCCESS,
-        "asked, and allowed"
-    );
+    let listed = agents.ssh_add(&agents.backend_socket(), &["-l"]);
+    assert!(listed.contains(&agents.fingerprint()), "{listed}");
     answer("1").unwrap();
     assert_eq!(
         exchange(REMOVE_ALL),
-        SSH_AGENT_SUCCESS,
-        "the second of a pair is not asked"
-    );
-    assert_eq!(
-        exchange(REMOVE_ALL),
         SSH_AGENT_FAILURE,
-        "a third is asked, and refused"
+        "asked, and refused"
     );
-    // An allow does not carry over keys added since, over another
-    // connection.
-    assert_eq!(exchange(LIST), SSH2_AGENT_IDENTITIES_ANSWER);
     answer("0").unwrap();
     assert_eq!(
         exchange(REMOVE_ALL),
         SSH_AGENT_SUCCESS,
         "asked, and allowed"
     );
-    agents.add_key_to_backend();
     answer("1").unwrap();
     assert_eq!(
         exchange(REMOVE_ALL),
         SSH_AGENT_FAILURE,
-        "asked again, and refused"
+        "asked again right after, and refused"
     );
 }
 
@@ -436,7 +420,7 @@ fn a_caller_that_goes_away_takes_the_askpass_window_down() {
         );
     }
     // The backend, asked directly, still lists the key.
-    let mut backend = std::os::unix::net::UnixStream::connect(agents.path("backend.sock")).unwrap();
+    let mut backend = std::os::unix::net::UnixStream::connect(agents.backend_socket()).unwrap();
     let answer = agent_exchange(&mut backend, &[SSH2_AGENTC_REQUEST_IDENTITIES]);
     assert_eq!(
         agent_protocol::identities(&answer).map(|keys| keys.len()),
@@ -446,8 +430,11 @@ fn a_caller_that_goes_away_takes_the_askpass_window_down() {
 }
 
 #[test]
-fn a_terminal_whose_wrapper_is_gone_refuses_and_loses_its_socket() {
-    let agents = Agents::start(&[], &[]);
+fn a_closed_terminals_socket_leads_to_the_askpass() {
+    let askpass = tempfile::tempdir().unwrap();
+    let script = write_askpass(askpass.path());
+    std::fs::write(askpass.path().join("askpass.answer"), "0").unwrap();
+    let agents = Agents::start(&[], &[("SSH_ASKPASS", &script)]);
     agents.add_key_to_backend();
     let (channel, terminal_socket) =
         terminal_protocol::register_terminal(&agents.agent_socket()).unwrap();
@@ -456,18 +443,143 @@ fn a_terminal_whose_wrapper_is_gone_refuses_and_loses_its_socket() {
     let listed = agent_exchange(&mut client, &[SSH2_AGENTC_REQUEST_IDENTITIES]);
     assert_eq!(listed[0], SSH2_AGENT_IDENTITIES_ANSWER);
     drop(channel);
+    let is_link = || {
+        std::fs::symlink_metadata(&terminal_socket).is_ok_and(|meta| meta.file_type().is_symlink())
+    };
+    wait_for("the terminal's socket to become a link", is_link, || {
+        agents.log()
+    });
+    assert_eq!(
+        std::fs::read_link(&terminal_socket).unwrap(),
+        agents.agent_socket()
+    );
+    // The client still connected is asked in the askpass window.
+    let sign = sign_request(&agents.public_key_blob("key.pub"), b"made-up data");
+    assert_eq!(
+        agent_exchange(&mut client, &sign)[0],
+        SSH2_AGENT_SIGN_RESPONSE
+    );
+    let message = std::fs::read_to_string(askpass.path().join("askpass.message")).unwrap();
+    assert!(message.starts_with("Allow use of SSH key?"), "{message}");
+    std::fs::remove_file(askpass.path().join("askpass.message")).unwrap();
+    // A program that still has the path is asked in the askpass window.
+    let mut signer = agents
+        .sign_through("later.txt", &terminal_socket)
+        .spawn()
+        .unwrap();
+    assert!(wait_with_deadline(&mut signer, "the signer").success());
+    assert!(agents.signed("later.txt"));
+    let message = std::fs::read_to_string(askpass.path().join("askpass.message")).unwrap();
+    assert!(message.starts_with("Allow use of SSH key?"), "{message}");
+}
+
+/// A client that connects as the terminal's channel closes, both seen in
+/// one wake-up of the agent, is still served, and asked in the askpass
+/// window. The agent is stopped while both happen, so they are.
+#[test]
+fn a_client_connecting_as_its_terminal_closes_leads_to_the_askpass() {
+    let askpass = tempfile::tempdir().unwrap();
+    let script = write_askpass(askpass.path());
+    std::fs::write(askpass.path().join("askpass.answer"), "0").unwrap();
+    let agents = Agents::start(&[], &[("SSH_ASKPASS", &script)]);
+    agents.add_key_to_backend();
+    let (channel, terminal_socket) =
+        terminal_protocol::register_terminal(&agents.agent_socket()).unwrap();
+    let signal = |name: &str| {
+        let sent = Command::new("kill")
+            .args([name, &agents.sshure.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+    };
+    signal("-STOP");
+    let mut client = UnixStream::connect(&terminal_socket).unwrap();
+    drop(channel);
+    signal("-CONT");
+    let sign = sign_request(&agents.public_key_blob("key.pub"), b"made-up data");
+    assert_eq!(
+        agent_exchange(&mut client, &sign)[0],
+        SSH2_AGENT_SIGN_RESPONSE,
+        "{}",
+        agents.log()
+    );
+    let message = std::fs::read_to_string(askpass.path().join("askpass.message")).unwrap();
+    assert!(message.starts_with("Allow use of SSH key?"), "{message}");
+}
+
+#[test]
+fn a_terminal_asks_only_the_callers_its_wrapper_started() {
+    use std::os::unix::process::CommandExt;
+
+    let askpass = tempfile::tempdir().unwrap();
+    let script = write_askpass(askpass.path());
+    std::fs::write(askpass.path().join("askpass.answer"), "0").unwrap();
+    let agents = Agents::start(&[], &[("SSH_ASKPASS", &script)]);
+    agents.add_key_to_backend();
+    // A made-up wrapper: this test process. It allows every request and
+    // passes on who asked.
+    let (channel, terminal_socket) =
+        terminal_protocol::register_terminal(&agents.agent_socket()).unwrap();
+    let (requests, received) = mpsc::channel();
+    thread::spawn(move || {
+        while let Ok(terminal_protocol::FromAgent::Request(mut stream)) =
+            terminal_protocol::receive_request_stream(&channel)
+        {
+            let request = terminal_protocol::read_request(&mut stream).unwrap();
+            terminal_protocol::answer(&mut stream, &terminal_protocol::Verdict::Allow);
+            if requests.send(request.requested_by.clone()).is_err() {
+                return;
+            }
+        }
+    });
+
+    // A child in a session of its own, as Claude Code runs its commands:
+    // still the wrapper's, so the terminal asks.
+    let mut own_session = agents.sign_through("own-session.txt", &terminal_socket);
+    // SAFETY: setsid is async-signal-safe (signal-safety(7), man-pages
+    // 6.20), as code between fork and exec must be.
+    unsafe {
+        own_session.pre_exec(|| {
+            rustix::process::setsid()?;
+            Ok(())
+        });
+    }
+    let mut own_session = own_session.spawn().unwrap();
+    assert!(wait_with_deadline(&mut own_session, "the signer in its own session").success());
+    let asked_by = received.recv_timeout(DEADLINE).unwrap();
+    assert_eq!(asked_by[0][..3], ["ssh-keygen", "-Y", "sign"]);
+    assert!(!askpass.path().join("askpass.message").exists());
+
+    // A signer whose parent exits first, so it is no longer the wrapper's
+    // (as `code .` or a daemon leaves the shell): the askpass asks.
+    std::fs::write(agents.path("detached.txt"), "made-up data\n").unwrap();
+    std::fs::write(
+        agents.path("detached.sh"),
+        "parent=$1\n\
+         while read -r stat < /proc/$$/stat && set -- $stat && [ \"$4\" = \"$parent\" ]; do\n\
+           sleep 0.01\n\
+         done\n\
+         exec ssh-keygen -Y sign -U -f key.pub -n file detached.txt 2>/dev/null\n",
+    )
+    .unwrap();
+    let started = Command::new("sh")
+        .args(["-c", "sh detached.sh $$ &"])
+        .current_dir(agents.path("."))
+        .env("SSH_AUTH_SOCK", &terminal_socket)
+        .status()
+        .unwrap();
+    assert!(started.success());
     wait_for(
-        "the terminal's socket to be removed",
-        || !terminal_socket.exists(),
+        "the detached signer's signature",
+        || agents.signed("detached.txt"),
         || agents.log(),
     );
-    let sign = sign_request(&agents.public_key_blob("key.pub"), b"made-up data");
-    assert_eq!(agent_exchange(&mut client, &sign), [SSH_AGENT_FAILURE]);
-    let log = agents.log();
+    let message = std::fs::read_to_string(askpass.path().join("askpass.message")).unwrap();
     assert!(
-        log.contains("the wrapper of this terminal is gone"),
-        "{log}"
+        message.ends_with("Asked by: ssh-keygen -Y sign -U -f key.pub -n file detached.txt"),
+        "{message}"
     );
+    assert!(received.try_recv().is_err(), "the terminal was asked too");
 }
 
 #[test]
@@ -492,10 +604,10 @@ fn a_terminal_registers_only_through_the_agents_own_socket() {
 #[test]
 fn a_second_agent_does_not_start_and_a_left_over_socket_is_replaced() {
     let agents = Agents::start(&[], &[]);
-    let backend = agents.path("backend.sock");
+    let backend = agents.backend_socket();
     let second_dir = agents.path("second");
     std::fs::create_dir(&second_dir).unwrap();
-    std::os::unix::fs::symlink(agents.runtime_dir(), second_dir.join("runtime")).unwrap();
+    std::os::unix::fs::symlink(agents.runtime_dir(), runtime_dir_path(&second_dir)).unwrap();
     let mut second = start_sshure(
         &second_dir,
         &["--backend-socket".as_ref(), backend.as_os_str()],
@@ -503,20 +615,33 @@ fn a_second_agent_does_not_start_and_a_left_over_socket_is_replaced() {
     );
     assert_eq!(read_line(&mut second), "");
     assert!(!wait_with_deadline(&mut second, "the second agent").success());
-    let log = std::fs::read_to_string(second_dir.join("sshure.log")).unwrap();
+    let log = log(&second_dir);
     assert!(log.contains("in use by another process"), "{log}");
 
-    // Killed, the first leaves its socket behind; a new agent replaces it.
+    // Killed, the first leaves its socket behind, and its terminals'
+    // sockets (made-up ones here); a new agent replaces the first and
+    // removes the others and a link left in the making, keeping a link
+    // left in place of one.
     let mut agents = agents;
     agents.sshure.kill().unwrap();
     agents.sshure.wait().unwrap();
     assert!(agents.agent_socket().exists());
+    let socket_dir = SocketDir::in_runtime_dir(&agents.runtime_dir());
+    let dead_terminal = socket_dir.terminal(4242, 0);
+    drop(std::os::unix::net::UnixListener::bind(&dead_terminal).unwrap());
+    let closed_terminal = socket_dir.terminal(4242, 1);
+    std::os::unix::fs::symlink(agents.agent_socket(), &closed_terminal).unwrap();
+    let link_in_making = sshure::socket_dir::link_in_making(&socket_dir.terminal(4242, 2));
+    std::os::unix::fs::symlink(agents.agent_socket(), &link_in_making).unwrap();
     let mut third = start_sshure(
         agents.dir.path(),
         &["--backend-socket".as_ref(), backend.as_os_str()],
         &[],
     );
     assert!(read_line(&mut third).starts_with("SSH_AUTH_SOCK="));
+    assert!(!dead_terminal.exists());
+    assert!(std::fs::symlink_metadata(&link_in_making).is_err());
+    assert!(std::fs::symlink_metadata(&closed_terminal).is_ok());
     third.kill().unwrap();
     third.wait().unwrap();
 }
@@ -579,12 +704,12 @@ fn the_agent_starts_its_backend_and_ends_with_it() {
     // A csh user's SHELL, which would change ssh-agent's first line.
     let mut sshure = start_sshure(dir.path(), &[], &[("SHELL", Path::new("/made-up/tcsh"))]);
     assert!(read_line(&mut sshure).starts_with("SSH_AUTH_SOCK="));
-    let socket = SocketDir::in_runtime_dir(&dir.path().join("runtime")).agent();
+    let runtime_dir = runtime_dir_path(dir.path());
+    let socket = SocketDir::in_runtime_dir(&runtime_dir).agent();
     ssh_add(dir.path(), &socket, &["key"]);
     assert!(ssh_add(dir.path(), &socket, &["-l"]).contains(COMMENT));
 
     // Stopping the agent stops the backend, and both remove their sockets.
-    let runtime_dir = dir.path().join("runtime");
     let backend_socket = SocketDir::in_runtime_dir(&runtime_dir).backend();
     let backend = only_child(sshure.id());
     Command::new("kill")
@@ -610,7 +735,7 @@ fn the_agent_starts_its_backend_and_ends_with_it() {
         .unwrap();
     assert!(!wait_with_deadline(&mut sshure, "the agent to end").success());
     assert!(!socket.exists());
-    let log = std::fs::read_to_string(dir.path().join("sshure.log")).unwrap();
+    let log = log(dir.path());
     assert!(log.contains("the backend agent ended"), "{log}");
 }
 
@@ -633,12 +758,8 @@ fn a_backend_that_does_not_start_is_stopped() {
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut sshure = start_sshure(dir.path(), &["--backend".as_ref(), script.as_os_str()], &[]);
     assert!(!wait_with_deadline(&mut sshure, "the agent to give up").success());
-    let pid = std::fs::read_to_string(&pid_file).unwrap_or_else(|e| {
-        panic!(
-            "{e}: {}",
-            std::fs::read_to_string(dir.path().join("sshure.log")).unwrap()
-        )
-    });
+    let pid =
+        std::fs::read_to_string(&pid_file).unwrap_or_else(|e| panic!("{e}: {}", log(dir.path())));
     let left_running = Path::new("/proc").join(pid.trim()).exists();
     if left_running {
         Command::new("kill")
@@ -646,7 +767,7 @@ fn a_backend_that_does_not_start_is_stopped() {
             .status()
             .unwrap();
     }
-    let log = std::fs::read_to_string(dir.path().join("sshure.log")).unwrap();
+    let log = log(dir.path());
     assert!(!left_running && log.contains("did not start"), "{log}");
 }
 
@@ -674,7 +795,7 @@ fn removing_every_key_is_asked_once_and_refusing_keeps_them() {
     let agents = Agents::start(&[], &[]);
     agents.add_key_to_backend();
     let mut wrapped = agents.wrap(
-        "ssh-add -D; echo first $?; ssh-add -l >/dev/null; echo kept $?; \
+        "ssh-add -D; echo first $?; ssh-add -l >/dev/null; echo kept $?; read line; \
          ssh-add -D; echo second $?; ssh-add -l; echo finished; read line",
     );
     let asked_to_remove = |s: &Screen| {
@@ -686,21 +807,26 @@ fn removing_every_key_is_asked_once_and_refusing_keeps_them() {
     wrapped.wait_for_screen("the first prompt", asked_to_remove);
     assert!(wrapped.contents().contains("Asked by  ssh-add -D"));
     wrapped.type_keys(b"n");
-    wrapped.wait_for_screen("the key kept", |s| s.contents().contains("kept 0"));
-    assert!(!wrapped.contents().contains("first 0"));
+    // `ssh-add -D` also sends the protocol 1 remove-all, which is refused
+    // unasked, so there is one prompt each time. The shell waits for a
+    // line before asking again, so the first prompt is gone for good.
+    wrapped.wait_for_screen("the refusal", |s| {
+        !s.prompt_is_up() && s.contents().contains("first 1\nkept 0")
+    });
+    let refused = "Remove every SSH key from the agent?: refused at the prompt";
+    assert!(agents.log().contains(refused));
+    assert!(
+        agents
+            .log()
+            .contains("the SSH protocol 1 request to remove every key is not served")
+    );
 
-    // `ssh-add -D` sends two remove-all messages; the first answer counts
-    // for both, so there is one prompt each time.
+    wrapped.type_keys(b"\r");
     wrapped.wait_for_screen("the second prompt", asked_to_remove);
     wrapped.type_keys(b"y");
     wrapped.wait_for_screen("the keys removed", |s| {
         s.contents().contains("The agent has no identities.")
     });
     assert!(wrapped.contents().contains("second 0"));
-    assert!(
-        agents
-            .log()
-            .contains("Remove every SSH key from the agent?: refused at the prompt")
-    );
     finish(wrapped);
 }

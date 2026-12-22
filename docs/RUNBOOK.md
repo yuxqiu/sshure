@@ -36,11 +36,8 @@ while idle never settles, and the check times out naming the step.
 
 ```
 nix build            # result/bin/sshure; runs the test suite in the sandbox
-nix flake check --max-jobs 1   # the checks CI runs: that build, Clippy, rustfmt,
-                                # the libghostty-vt and Zig version checks,
-                                # the Home Manager module, and its startup
-                                # code in bash, fish and nushell
-                                # (session-socket)
+nix flake check --max-jobs 1   # the checks CI runs, that build among them
+                                # (nix/checks.nix, each described there)
 ```
 
 `--max-jobs 1` keeps the package and Clippy builds from running side by
@@ -114,8 +111,9 @@ SSHURE_CHECK_CLAUDE="$(command -v claude) --strict-mcp-config" \
 ```
 
 Claude Code gets only `PATH`, `TERM`, `HOME` (for its login),
-`XDG_RUNTIME_DIR` (a test directory) and `SSH_AUTH_SOCK` (the socket the
-wrapper got from the test's sshure for its terminal), so the calling
+`XDG_RUNTIME_DIR` (a test directory), and from the wrapper
+`SSH_AUTH_SOCK` (the socket it got from the test's sshure for its
+terminal), `SSHURE_WRAPPED_TTY` and `SSHURE_WRAPPER_PID`, so the calling
 session's `CLAUDE*` variables do not reach it.
 
 ## Mutation checks

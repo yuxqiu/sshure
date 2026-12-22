@@ -125,17 +125,24 @@ const KEY_TYPES: &[KeyType] = &[
     },
 ];
 
-/// The key type named `name`, and whether `name` is its certificate type.
-pub fn find(name: &str) -> Option<(&'static KeyType, bool)> {
+/// Whether a key type's name is that of the plain key or its certificate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyForm {
+    Plain,
+    Certificate,
+}
+
+/// The key type named `name`, and which of its forms `name` names.
+pub fn find(name: &str) -> Option<(&'static KeyType, KeyForm)> {
     let name = ALIASES
         .iter()
         .find_map(|&(alias, canonical)| (alias == name).then_some(canonical))
         .unwrap_or(name);
     KEY_TYPES.iter().find_map(|key_type| {
         if key_type.name == name {
-            Some((key_type, false))
+            Some((key_type, KeyForm::Plain))
         } else if key_type.certificate_name == name {
-            Some((key_type, true))
+            Some((key_type, KeyForm::Certificate))
         } else {
             None
         }
@@ -171,12 +178,9 @@ const ALIASES: &[(&str, &str)] = &[
 
 /// The fields of a private key of type `name` after the name.
 pub fn private_fields(name: &str) -> Option<&'static [KeyField]> {
-    find(name).map(|(key_type, certificate)| {
-        if certificate {
-            key_type.certificate_private_fields
-        } else {
-            key_type.private_fields
-        }
+    find(name).map(|(key_type, form)| match form {
+        KeyForm::Plain => key_type.private_fields,
+        KeyForm::Certificate => key_type.certificate_private_fields,
     })
 }
 
@@ -194,8 +198,8 @@ mod tests {
             assert_eq!(names.iter().filter(|n| *n == name).count(), 1, "{name}");
         }
         assert_eq!(
-            find("ssh-ed25519-cert-v01@openssh.com").map(|(t, c)| (t.name, c)),
-            Some(("ssh-ed25519", true))
+            find("ssh-ed25519-cert-v01@openssh.com").map(|(t, form)| (t.name, form)),
+            Some(("ssh-ed25519", KeyForm::Certificate))
         );
         assert!(find("made-up@example.org").is_none());
         // Every alias names a type in the table.
@@ -203,8 +207,8 @@ mod tests {
             assert!(find(alias).is_some(), "{alias}");
         }
         assert_eq!(
-            find("rsa-sha2-512-cert-v01@openssh.com").map(|(t, c)| (t.name, c)),
-            Some(("ssh-rsa", true))
+            find("rsa-sha2-512-cert-v01@openssh.com").map(|(t, form)| (t.name, form)),
+            Some(("ssh-rsa", KeyForm::Certificate))
         );
     }
 }

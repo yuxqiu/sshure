@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use sshure::{agent, session_socket, wrap};
+use sshure::{agent, session_socket, shell_init, wrap};
 
 /// An SSH agent proxy that asks "are you sshure?" before every use of a key.
 #[derive(Parser)]
@@ -35,11 +35,25 @@ enum Command {
         #[arg(long, conflicts_with = "backend")]
         backend_socket: Option<PathBuf>,
     },
-    /// Print the socket this session's programs use as SSH_AUTH_SOCK, for
-    /// a shell's startup file: a forwarded agent, a wrapped terminal's own
-    /// socket, or else the agent's. With neither a forwarded agent nor a
-    /// usable $XDG_RUNTIME_DIR, prints nothing, and says why when
-    /// standard error is a terminal.
+    /// Print the line a shell's startup file evaluates: with --wrap, one
+    /// that starts the shell again inside `sshure wrap` when its terminal
+    /// is not wrapped yet; otherwise one that sets SSH_AUTH_SOCK to the
+    /// socket this session's programs use (a forwarded agent, a wrapped
+    /// terminal's own socket, or else the agent's), or unsets it when
+    /// there is no agent. Bash and zsh: `eval "$(sshure shell-init bash
+    /// --wrap $$)"`; fish: `eval (sshure shell-init fish --wrap
+    /// $fish_pid | string collect)`.
+    ShellInit {
+        /// The language of the line.
+        syntax: sshure::shell_syntax::Syntax,
+        /// Start the shell with this process id again inside `sshure
+        /// wrap` when it is interactive on a terminal not wrapped yet.
+        #[arg(long, value_name = "SHELL_PID")]
+        wrap: Option<u32>,
+    },
+    /// Print the socket this session's programs use as SSH_AUTH_SOCK, as
+    /// `shell-init` sets it, for nushell's startup file; nothing when
+    /// there is no agent.
     SessionSocket,
 }
 
@@ -54,6 +68,9 @@ fn main() -> ExitCode {
             Some(socket) => agent::Backend::Socket(socket),
             None => agent::Backend::Program(backend),
         }),
+        Command::ShellInit { syntax, wrap } => {
+            shell_init::print(syntax, wrap).map(|()| ExitCode::SUCCESS)
+        }
         Command::SessionSocket => session_socket::print().map(|()| ExitCode::SUCCESS),
     };
     match result {

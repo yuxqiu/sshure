@@ -1,0 +1,7 @@
+{
+  "sh": "eval \"$(@sshure@ shell-init @shell@@wrap@)\"",
+  "shWrap": " --wrap $$",
+  "fish": "eval (@sshure@ shell-init fish@wrap@ | string collect)",
+  "fishWrap": " --wrap $fish_pid",
+  "nu": "let sshure_socket = (^@sshure@ session-socket)\nif ($sshure_socket | is-empty) { hide-env -i SSH_AUTH_SOCK } else { $env.SSH_AUTH_SOCK = $sshure_socket }"
+}

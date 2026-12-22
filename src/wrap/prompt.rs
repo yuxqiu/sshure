@@ -1,14 +1,16 @@
 //! The confirmation prompt: what it says, how it is laid out for a screen
 //! size, and how it is drawn. No I/O here.
 
-use super::keys::{ALLOW_KEY, PROMPT_DRAWN_QUERY, PROMPT_INPUT, REFUSE_KEY};
-use super::screen::DRAWING_STATE;
+use super::keys::{ALLOW_KEY, PROMPT_INPUT, REFUSE_KEY};
+use super::replies::DrawnQuery;
+use super::screen::PromptScreen;
 use crate::terminal_protocol::{
     Action, CHAIN_LABEL, KEY_LABEL, KeyIdentity, READER_LABEL, ShownCaller, ShownRequest, Subject,
 };
 
 mod text;
-use text::{both_ends, columns, ending, fit, wrap};
+use crate::shown_text::Kept;
+use text::{columns, fit, wrap};
 
 /// How a piece of the prompt looks. Every piece is drawn in 24-bit colours
 /// (SGR 38;2 and 48;2, xterm "Control Sequences"), text and background, so
@@ -104,7 +106,11 @@ pub fn notice(screen: ScreenTooSmall) -> Vec<PromptLine> {
         col: 0,
         spans: vec![span(
             Style::Question,
-            fit(&notice, usize::from(screen.cols).saturating_sub(1)),
+            fit(
+                &notice,
+                usize::from(screen.cols).saturating_sub(1),
+                Kept::Start,
+            ),
         )],
     }]
 }
@@ -128,7 +134,7 @@ const _: () = assert!(
 /// algorithm and fingerprint) or the smartcard reader; none for removing
 /// every key or locking the agent. The fingerprint and the reader wrap
 /// rather than being cut: they tell apart keys with the same comment.
-fn subject_rows(action: &Action, value_width: usize) -> Vec<Vec<Span>> {
+fn subject_rows(action: &Action<KeyIdentity>, value_width: usize) -> Vec<Vec<Span>> {
     let Some(subject) = action.subject() else {
         return Vec::new();
     };
@@ -217,9 +223,9 @@ impl ChainEntry {
             let rest = rest.trim_end();
             // The rows above show the start; with none, the row shows both.
             text_rows.push(if text_rows.is_empty() {
-                both_ends(rest, width)
+                fit(rest, width, Kept::StartAndEnd)
             } else {
-                ending(rest, width)
+                fit(rest, width, Kept::End)
             });
         }
         let continuation = " ".repeat(columns(&self.prefix));
@@ -338,11 +344,11 @@ fn key_row(key: &KeyIdentity, value_width: usize) -> Vec<Span> {
     let comment_shown = columns(&comment).min(KEY_ROW_MIN_COMMENT);
     if value_width < columns(&algorithm) + columns(KEY_GAP) + comment_shown {
         // Too narrow for both: the comment says more than the algorithm.
-        return vec![span(style, fit(&comment, value_width))];
+        return vec![span(style, fit(&comment, value_width, Kept::Start))];
     }
     let comment_width = value_width - columns(&algorithm) - columns(KEY_GAP);
     vec![
-        span(style, fit(&comment, comment_width)),
+        span(style, fit(&comment, comment_width, Kept::Start)),
         span(Style::Plain, KEY_GAP),
         span(Style::Muted, algorithm),
     ]
@@ -554,16 +560,15 @@ fn frame(content: Vec<Row>, widest: usize, roomy: bool) -> Vec<Vec<Span>> {
     lines
 }
 
-/// Draws a prompt laid out as `lines`; the only way a prompt reaches the
-/// terminal. The terminal is first put in the one state the drawing
-/// assumes (`DRAWING_STATE`: no origin mode, the whole screen as scroll
-/// region, so absolute cursor moves count from the screen's corner) and
-/// the one input form a prompt reads (`PROMPT_INPUT`). Then the cursor is
-/// hidden, each line placed with an absolute cursor move, and attributes
-/// reset after. Last comes `PROMPT_DRAWN_QUERY`, whose reply lets keys
-/// answer.
-pub fn draw(lines: &[PromptLine]) -> Vec<u8> {
-    let mut out = format!("{DRAWING_STATE}{PROMPT_INPUT}\x1b[0m\x1b[?25l");
+/// Draws a prompt laid out as `lines` on `screen`; the only way a prompt
+/// reaches the terminal. The terminal is first put in the state the
+/// drawing assumes, `PromptScreen::drawing_state` (origin mode off, so
+/// absolute cursor moves count from the screen's corner), and the one
+/// input form a prompt reads (`PROMPT_INPUT`). Then the cursor is hidden,
+/// each line placed with an absolute cursor move, and attributes reset
+/// after. Last comes `query`, whose reply lets keys answer.
+pub fn draw(screen: PromptScreen, lines: &[PromptLine], query: DrawnQuery) -> Vec<u8> {
+    let mut out = format!("{}{PROMPT_INPUT}\x1b[0m\x1b[?25l", screen.drawing_state());
     for line in lines {
         // DECSWL (`ESC # 5`, xterm "Control Sequences"): the row is drawn
         // single width even if the program made it double width or height,
@@ -577,7 +582,7 @@ pub fn draw(lines: &[PromptLine]) -> Vec<u8> {
         }
         out.push_str("\x1b[0m");
     }
-    out.push_str(PROMPT_DRAWN_QUERY);
+    out.push_str(query.as_str());
     out.into_bytes()
 }
 
@@ -585,7 +590,17 @@ pub fn draw(lines: &[PromptLine]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::terminal_protocol::tests::{made_up_key, made_up_request};
+    use crate::wrap::replies::{DueReplies, PROMPT_DRAWN_QUERY, Prompts, TerminalKind};
     use unicode_width::UnicodeWidthStr;
+
+    /// `lines` as drawn on a full-screen program's cleared screen.
+    fn drawn(lines: &[PromptLine]) -> String {
+        let query = DueReplies::start(Prompts::Shown(TerminalKind::Other))
+            .0
+            .prompt_drawn()
+            .0;
+        String::from_utf8(draw(PromptScreen::ProgramScreenCleared, lines, query)).unwrap()
+    }
 
     /// The text of `line`, without its styles.
     fn text(line: &PromptLine) -> String {
@@ -699,21 +714,31 @@ mod tests {
             })
         };
         request.forwarded_from = vec![host("SHA256:made-up-near"), host("SHA256:made-up-far")];
-        let width = 30;
-        let entries = chain_entries(&request.shown(), width);
-        assert_eq!(entries.len(), 3);
-        assert!(entries[1..].iter().all(|e| e.text_rows(width).len() > 1));
-        // One row each, and the one spare row to the last entry.
-        let rows: Vec<String> = chain_rows(&entries, width, 4)
-            .unwrap()
-            .iter()
-            .map(|row| row.iter().map(|s| s.text.as_str()).collect())
-            .collect();
-        assert_eq!(rows.len(), 4, "{rows:?}");
-        assert!(rows[0].contains("ssh -A devbox"), "{rows:?}");
-        assert!(rows[1].contains("…"), "{rows:?}");
-        assert!(rows[2].contains("a program on"), "{rows:?}");
-        assert!(rows[3].contains("SHA256:made-up-far"), "{rows:?}");
+        // An 11-row screen leaves the chain four rows: one per entry, and
+        // the spare one to the last, though both hosts need more.
+        let shown = picture(&request.shown(), 11, 44);
+        let row_of = |text: &str| {
+            shown
+                .lines()
+                .position(|row| row.contains(text))
+                .unwrap_or_else(|| panic!("{text} not shown:\n{shown}"))
+        };
+        assert_eq!(
+            row_of("ssh -A devbox") + 1,
+            row_of("└─ forwarded"),
+            "{shown}"
+        );
+        assert_eq!(row_of("└─ forwarded"), row_of("de-up-near"), "{shown}");
+        assert_eq!(
+            row_of("└─ forwarded") + 1,
+            row_of("└─ a program on"),
+            "{shown}"
+        );
+        assert_eq!(
+            row_of("└─ a program on") + 1,
+            row_of("SHA256:made-up-far"),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -874,7 +899,7 @@ mod tests {
 
     #[test]
     fn each_action_asks_its_own_question() {
-        let asking = |action: Action| {
+        let asking = |action: Action<KeyIdentity>| {
             let mut request = made_up_request("demo@laptop", vec![argv("ssh-add -D")]);
             request.action = action;
             picture(&request.shown(), 24, 80)
@@ -906,17 +931,17 @@ mod tests {
     #[test]
     fn every_row_is_drawn_single_width() {
         let lines = layout(&git_push(), 24, 80).unwrap();
-        let drawn = String::from_utf8(draw(&lines)).unwrap();
+        let drawn = drawn(&lines);
         assert_eq!(drawn.matches("H\x1b#5").count(), lines.len(), "{drawn:?}");
     }
 
     #[test]
     fn the_answer_keys_are_coloured() {
-        let drawn = String::from_utf8(draw(&layout(&git_push(), 24, 80).unwrap())).unwrap();
+        let drawn = drawn(&layout(&git_push(), 24, 80).unwrap());
         assert!(drawn.contains(&format!("\x1b[{}m[y]", Style::AllowKey.sgr())));
         assert!(drawn.contains(&format!("\x1b[{}m[n]", Style::RefuseKey.sgr())));
         assert_ne!(Style::AllowKey.pen(), Style::RefuseKey.pen());
-        assert!(drawn.ends_with(&format!("\x1b[0m{PROMPT_DRAWN_QUERY}")));
+        assert!(drawn.ends_with(PROMPT_DRAWN_QUERY), "{drawn:?}");
     }
 
     /// The WCAG 2.2 contrast ratio of two colours ("contrast ratio" and
@@ -952,10 +977,10 @@ mod tests {
     fn every_cell_is_drawn_in_its_own_colours() {
         // Hidden behind the program's colours otherwise: every text after a
         // style change sets both colours, until the reset after each row.
-        let drawn = String::from_utf8(draw(&layout(&git_push(), 24, 80).unwrap())).unwrap();
+        let drawn = drawn(&layout(&git_push(), 24, 80).unwrap());
         let rows = drawn.split("\x1b#5").skip(1);
         for row in rows {
-            let row = row.split("\x1b[0m\x1b[").next().unwrap();
+            let row = row.split("\x1b[0m").next().unwrap();
             for styled in row.split("\x1b[").filter(|s| !s.is_empty()) {
                 assert!(
                     styled.starts_with('0')

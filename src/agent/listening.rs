@@ -3,7 +3,6 @@
 //! out of file descriptors.
 
 use std::collections::HashSet;
-use std::convert::Infallible;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -14,13 +13,23 @@ use anyhow::{Context, bail};
 use rustix::event::{PollFd, PollFlags};
 
 use crate::poll;
+use crate::socket_dir::SocketDir;
 
-/// The files of the sockets the agent listens on, each removed when the
-/// agent stops listening on it and all of them when it ends.
+/// The files the agent leaves in the socket directory: the sockets it
+/// listens on, each removed when it stops listening on it, and the links
+/// left in place of terminals' sockets (`ListeningSocket::replace_with_link`);
+/// all of them are removed when the agent ends.
 #[derive(Default)]
 pub(super) struct SocketFiles(Mutex<HashSet<PathBuf>>);
 
 impl SocketFiles {
+    fn insert(&self, path: &Path) {
+        self.0
+            .lock()
+            .expect("no thread panics holding it")
+            .insert(path.to_owned());
+    }
+
     fn remove(&self, path: &Path) {
         if self
             .0
@@ -39,21 +48,102 @@ impl SocketFiles {
     }
 }
 
+/// Locks `path` for as long as the returned file is open, or fails when
+/// another process holds it: the agent that holds it is the one that
+/// claims and binds the sockets, so two agents starting at once cannot
+/// each remove the other's. The file is left in place; removing it would
+/// let a third agent lock a new file while the first holds the old one.
+/// `File::try_lock` is `flock(LOCK_EX | LOCK_NB)` on Linux (Rust 1.100.0
+/// `library/std/src/sys/fs/unix.rs`, which opens files close-on-exec, so
+/// a backend the agent starts does not hold it), released when the agent
+/// exits.
+pub(super) fn lock_as_the_only_agent(path: &Path) -> anyhow::Result<std::fs::File> {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => bail!(
+            "{} is in use by another process (another sshure agent?)",
+            path.display()
+        ),
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("locking {}", path.display()))
+        }
+    }
+}
+
 /// Makes `path` free to listen on. A socket that answers there belongs to a
 /// live process (`likely_holder` names what it most likely is), which keeps
 /// it, and the caller fails. One that refuses connections was left by a
 /// process that is gone (killed before it could remove it), and is removed.
+/// So is a link: an agent leaves one only in place of a terminal's socket,
+/// whose path that agent never listens on again, so a link at a path an
+/// agent is about to listen on was left by an earlier one.
 pub(super) fn claim_socket_path(path: &Path, likely_holder: &str) -> anyhow::Result<()> {
-    match UnixStream::connect(path) {
-        Ok(_) => bail!(
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return std::fs::remove_file(path).with_context(|| format!("removing {}", path.display()));
+    }
+    match socket_holder(path).with_context(|| format!("checking {}", path.display()))? {
+        SocketHolder::Live => bail!(
             "{} is in use by another process ({likely_holder}?)",
             path.display()
         ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+        SocketHolder::NoSocket => Ok(()),
+        SocketHolder::Gone => {
             std::fs::remove_file(path).with_context(|| format!("removing {}", path.display()))
         }
-        Err(e) => Err(e).with_context(|| format!("checking {}", path.display())),
+    }
+}
+
+/// Who holds the socket at a path, as connecting to it tells.
+enum SocketHolder {
+    /// A live process: the connection was accepted.
+    Live,
+    /// A process that is gone: the connection was refused, as for a
+    /// socket nothing listens on.
+    Gone,
+    /// Nothing is at the path.
+    NoSocket,
+}
+
+fn socket_holder(path: &Path) -> std::io::Result<SocketHolder> {
+    match UnixStream::connect(path) {
+        Ok(_) => Ok(SocketHolder::Live),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SocketHolder::NoSocket),
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => Ok(SocketHolder::Gone),
+        Err(e) => Err(e),
+    }
+}
+
+/// Removes the terminals' sockets in `socket_dir` that refuse
+/// connections: an agent killed before it could replace them with links
+/// left them, and a shell would otherwise keep such a path
+/// (`SessionEnv::session_socket` keeps a terminal's socket that is there)
+/// rather than take the agent's own. Called once this agent holds the
+/// agent's socket, so no other agent serves them. Links are left: they
+/// lead to the agent's socket. Links an agent killed while making one
+/// left (`socket_dir::link_in_making`) are removed: no other agent makes
+/// one while this one holds the agent's lock. Each failure is logged.
+pub(super) fn remove_dead_terminal_sockets(socket_dir: &SocketDir) {
+    use std::os::unix::fs::FileTypeExt;
+    match socket_dir.links_in_making() {
+        Ok(links) => links.iter().for_each(|link| remove_socket_file(link)),
+        Err(e) => eprintln!("sshure: listing the links in the making: {e}"),
+    }
+    let sockets = match socket_dir.terminal_sockets() {
+        Ok(sockets) => sockets,
+        Err(e) => return eprintln!("sshure: listing the terminals' sockets: {e}"),
+    };
+    for path in sockets {
+        let is_socket =
+            std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_socket());
+        if is_socket && matches!(socket_holder(&path), Ok(SocketHolder::Gone)) {
+            remove_socket_file(&path);
+        }
     }
 }
 
@@ -63,11 +153,14 @@ fn remove_socket_file(path: &Path) {
     }
 }
 
-/// A socket the agent listens on; dropping it removes its file.
+/// A socket the agent listens on; dropping it removes its file, unless the
+/// file has become a link (`replace_with_link`).
 pub(super) struct ListeningSocket {
     listener: UnixListener,
     path: PathBuf,
-    files: Arc<SocketFiles>,
+    /// The agent's files, from which dropping this removes its own; `None`
+    /// once its path is a link, which stays until the agent ends.
+    removed_from: Option<Arc<SocketFiles>>,
 }
 
 impl ListeningSocket {
@@ -84,16 +177,12 @@ impl ListeningSocket {
         claim_socket_path(path, likely_holder)?;
         let listener =
             UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
-        files
-            .0
-            .lock()
-            .expect("no thread panics holding it")
-            .insert(path.to_owned());
+        files.insert(path);
         // Made before anything else can fail, so dropping it removes the file.
         let socket = Self {
             listener,
             path: path.to_owned(),
-            files: Arc::clone(files),
+            removed_from: Some(Arc::clone(files)),
         };
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
             .with_context(|| format!("restricting {} to this user", path.display()))?;
@@ -103,11 +192,43 @@ impl ListeningSocket {
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Stops listening and leaves at the socket's path a symbolic link to
+    /// `target`, so a client that still has the path (a program that
+    /// outlived its terminal) reaches `target`: `connect` follows a link
+    /// to a socket (measured, Linux 6.18). The link is made under another
+    /// name and renamed over the socket (rename(2), man-pages 6.20: the
+    /// replacement is atomic), so the path leads somewhere throughout; one
+    /// left under that name by an earlier agent with this pid, killed
+    /// between the two steps, is removed first. The link stays until the
+    /// agent ends. If it cannot be made, the socket file is removed as for
+    /// a socket dropped, and the reason logged. It keeps listening until
+    /// dropped, so the clients already waiting can still be taken
+    /// (`Until::NoneWaiting`).
+    pub(super) fn replace_with_link(&mut self, target: &Path) {
+        let made = crate::socket_dir::link_in_making(&self.path);
+        let _ = std::fs::remove_file(&made);
+        let linked = std::os::unix::fs::symlink(target, &made)
+            .and_then(|()| std::fs::rename(&made, &self.path));
+        match linked {
+            Ok(()) => self.removed_from = None,
+            Err(e) => {
+                let _ = std::fs::remove_file(&made);
+                eprintln!(
+                    "sshure: leaving a link to {} at {}: {e}",
+                    target.display(),
+                    self.path.display()
+                );
+            }
+        }
+    }
 }
 
 impl Drop for ListeningSocket {
     fn drop(&mut self) {
-        self.files.remove(&self.path);
+        if let Some(files) = &self.removed_from {
+            files.remove(&self.path);
+        }
     }
 }
 
@@ -169,60 +290,53 @@ impl SpareDescriptor {
     }
 }
 
-/// Serves each client of `socket` with `serve_client`, on a thread of its
-/// own. `spare` is given up to refuse a client when out of file
-/// descriptors. It returns only with a failure the agent cannot get past
-/// (`accept`).
-pub(super) fn serve_clients_forever<F>(
-    socket: &ListeningSocket,
-    spare: &SpareDescriptor,
-    serve_client: F,
-) -> anyhow::Result<Infallible>
-where
-    F: Fn(UnixStream) -> anyhow::Result<()> + Clone + Send + 'static,
-{
-    loop {
-        serve_next(socket, spare, &serve_client, None)?;
-    }
+/// When serving a socket's clients stops.
+pub(super) enum Until<'a> {
+    /// Never: only a failure the agent cannot get past (`accept`) ends it.
+    Never,
+    /// Once this stream (a terminal's channel) hangs up.
+    Hangup(&'a UnixStream),
+    /// Once no client is waiting: for a socket whose path is a link
+    /// (`replace_with_link`), which no other client reaches, so the ones
+    /// queued are served before it is closed, which would reset them.
+    NoneWaiting,
 }
 
-/// As [`serve_clients_forever`], until `hangup` hangs up: then `Ok`.
-pub(super) fn serve_clients_until_hangup<F>(
+/// Serves each client of `socket` with `serve_client`, on a thread of its
+/// own, until `until` says. `spare` is given up to refuse a client when
+/// out of file descriptors.
+pub(super) fn serve_clients<F>(
     socket: &ListeningSocket,
     spare: &SpareDescriptor,
     serve_client: F,
-    hangup: &UnixStream,
+    until: Until<'_>,
 ) -> anyhow::Result<()>
 where
     F: Fn(UnixStream) -> anyhow::Result<()> + Clone + Send + 'static,
 {
-    while !serve_next(socket, spare, &serve_client, Some(hangup))? {}
-    Ok(())
-}
-
-/// Waits for a client of `socket`, or for `hangup` (when given) to hang
-/// up, and starts serving the client: `true` once `hangup` has hung up.
-fn serve_next<F>(
-    socket: &ListeningSocket,
-    spare: &SpareDescriptor,
-    serve_client: &F,
-    hangup: Option<&UnixStream>,
-) -> anyhow::Result<bool>
-where
-    F: Fn(UnixStream) -> anyhow::Result<()> + Clone + Send + 'static,
-{
-    let mut fds = vec![PollFd::new(&socket.listener, PollFlags::IN)];
-    fds.extend(hangup.map(poll::hangup_watch));
-    poll::poll_retrying(&mut fds, poll::Wait::Forever).context("waiting for a client")?;
-    if fds.get(1).is_some_and(|watch| !watch.revents().is_empty()) {
-        return Ok(true);
+    let wait = match until {
+        Until::NoneWaiting => poll::Wait::Now,
+        Until::Never | Until::Hangup(_) => poll::Wait::Forever,
+    };
+    loop {
+        let mut fds = vec![PollFd::new(&socket.listener, PollFlags::IN)];
+        if let Until::Hangup(hangup) = until {
+            fds.push(poll::hangup_watch(hangup));
+        }
+        poll::poll_retrying(&mut fds, wait).context("waiting for a client")?;
+        if fds.get(1).is_some_and(|watch| !watch.revents().is_empty()) {
+            return Ok(());
+        }
+        if !fds[0].revents().contains(PollFlags::IN) {
+            if matches!(until, Until::NoneWaiting) {
+                return Ok(());
+            }
+            continue;
+        }
+        if let Some(client) = accept(spare, &socket.listener)? {
+            start_client(client, serve_client.clone());
+        }
     }
-    if fds[0].revents().contains(PollFlags::IN)
-        && let Some(client) = accept(spare, &socket.listener)?
-    {
-        start_client(client, serve_client.clone());
-    }
-    Ok(false)
 }
 
 /// The next client of `listener`, called once poll says one is waiting;
@@ -277,5 +391,35 @@ where
     });
     if let Err(e) = started {
         eprintln!("sshure: refused a client: starting a thread for it: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_agent_at_a_time_holds_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.lock");
+        let first = lock_as_the_only_agent(&path).unwrap();
+        let second = lock_as_the_only_agent(&path).unwrap_err().to_string();
+        assert!(second.contains("in use by another process"), "{second}");
+        drop(first);
+        lock_as_the_only_agent(&path).unwrap();
+    }
+
+    #[test]
+    fn a_link_left_at_a_socket_path_is_removed_even_where_it_leads_to_a_live_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("agent.sock");
+        let _listener = UnixListener::bind(&live).unwrap();
+        let left = dir.path().join("terminal-1-0.sock");
+        std::os::unix::fs::symlink(&live, &left).unwrap();
+        claim_socket_path(&left, "a made-up holder").unwrap();
+        assert!(std::fs::symlink_metadata(&left).is_err());
+        // The live socket itself is kept, and its holder named.
+        let in_use = claim_socket_path(&live, "a made-up holder").unwrap_err();
+        assert!(format!("{in_use}").contains("a made-up holder"), "{in_use}");
     }
 }

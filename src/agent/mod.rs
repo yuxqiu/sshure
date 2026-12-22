@@ -4,10 +4,11 @@
 //! signature and before keys are removed or the agent locked, and drops the
 //! confirm constraint from keys added through it.
 //!
-//! Who asks depends on the socket a client came to: each wrapped terminal
-//! has its own (`terminal`), whose wrapper draws the prompt; the agent's
-//! own socket, used outside wrapped terminals, asks through the desktop
-//! askpass.
+//! Who asks depends on the socket a client came to and on who started
+//! the client: each wrapped terminal has its own socket (`terminal`),
+//! whose wrapper draws the prompt for the clients it started; every other
+//! client, of a terminal's socket or of the agent's own, is asked through
+//! the desktop askpass.
 //!
 //! Each client connection gets its own thread and its own connection to the
 //! backend, so a prompt waiting for an answer holds up no one else, and
@@ -23,7 +24,7 @@ mod message;
 mod peer;
 mod terminal;
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
@@ -39,13 +40,11 @@ use signal_hook::iterator::Signals;
 use crate::agent_protocol;
 use crate::shown_text::sanitize;
 use crate::socket_dir::SocketDir;
-use crate::terminal_protocol::{
-    self, Action, ConfirmRequest, HostKey, KeyIdentity, REMOVE_QUESTION, SIGN_QUESTION,
-    ShownRequest, Verdict,
-};
+use crate::terminal_protocol::{self, Action, ConfirmRequest, HostKey, KeyIdentity, Verdict};
+use askpass::NoTerminal;
 pub use backend::Backend;
-use listening::{ListeningSocket, SocketFiles, SpareDescriptor, serve_clients_forever};
-use message::{Asked, Handling};
+use listening::{ListeningSocket, SocketFiles, SpareDescriptor, Until, serve_clients};
+use message::Handling;
 
 /// How asking a person ended.
 enum Outcome {
@@ -54,14 +53,14 @@ enum Outcome {
     CallerGone,
 }
 
-/// The socket a client came to, which decides who asks the person about
-/// its requests and whether it may register a terminal.
+/// The socket a client came to, which decides whether its wrapper may ask
+/// the person about its requests and whether it may register a terminal.
 #[derive(Clone)]
 enum ClientSocket {
-    /// The agent's own socket: the desktop askpass (`SSH_ASKPASS`, if set)
-    /// asks, and wrappers register their terminals here.
-    Agent { askpass: Option<Arc<OsStr>> },
-    /// A terminal's socket: its wrapper asks.
+    /// The agent's own socket: the desktop askpass asks, and wrappers
+    /// register their terminals here.
+    Agent,
+    /// A terminal's socket: its wrapper asks the clients it started.
     Terminal(Arc<terminal::Terminal>),
 }
 
@@ -71,24 +70,21 @@ impl ClientSocket {
     /// terminal's, the message is an extension like any other, which the
     /// backend refuses.
     fn takes_registrations(&self) -> bool {
-        matches!(self, ClientSocket::Agent { .. })
+        matches!(self, ClientSocket::Agent)
     }
 
-    /// The wrapper's process, which the question's chain of callers stops
-    /// at.
-    fn wrapper_pid(&self) -> Option<u32> {
+    /// The terminal that asks a client with `ancestry` (`caller::ancestry`)
+    /// that came to this socket, or why none does: a terminal asks only
+    /// clients its wrapper started.
+    fn asking_terminal(&self, ancestry: &[u32]) -> Result<&terminal::Terminal, NoTerminal> {
         match self {
-            ClientSocket::Agent { .. } => None,
-            ClientSocket::Terminal(terminal) => Some(terminal.wrapper_pid),
-        }
-    }
-
-    /// Asks about `request` for `caller`, whose hanging up withdraws it.
-    /// An error is the reason it is refused unanswered.
-    fn ask(&self, request: &ShownRequest, caller: &UnixStream) -> Result<Outcome, String> {
-        match self {
-            ClientSocket::Agent { askpass } => askpass::ask(askpass.as_deref(), request, caller),
-            ClientSocket::Terminal(terminal) => terminal.ask(request, caller),
+            ClientSocket::Agent => Err(NoTerminal::AgentSocket),
+            ClientSocket::Terminal(terminal)
+                if caller::started_by(ancestry, terminal.wrapper_pid) =>
+            {
+                Ok(terminal)
+            }
+            ClientSocket::Terminal(_) => Err(NoTerminal::NotStartedByWrapper),
         }
     }
 }
@@ -110,6 +106,8 @@ struct Agent {
     terminals_opened: AtomicU64,
     uid: rustix::process::Uid,
     spare_descriptor: SpareDescriptor,
+    /// `SSH_ASKPASS`, if set.
+    askpass: Option<OsString>,
 }
 
 impl Agent {
@@ -134,7 +132,8 @@ struct Leftovers {
 }
 
 impl Leftovers {
-    /// Removes the sockets and sends the backend SIGTERM. The kernel's
+    /// Removes the agent's files (its sockets, and the links left in place
+    /// of closed terminals' sockets) and sends the backend SIGTERM. The kernel's
     /// parent-death signal alone does not reach a set-group-ID
     /// `ssh-agent` (`backend::spawn`), which would go on signing at its
     /// socket. A backend that has ended and been waited for is left alone.
@@ -153,6 +152,9 @@ impl Leftovers {
 pub fn run(backend: Backend) -> anyhow::Result<ExitCode> {
     let socket_dir = SocketDir::from_env()?;
     socket_dir.create()?;
+    // Held until the sockets are removed, so another agent claims none of
+    // them before this one has let them go.
+    let _only_agent = listening::lock_as_the_only_agent(&socket_dir.agent_lock())?;
     let leftovers = Arc::new(Leftovers::default());
     clear_on_signal(Arc::clone(&leftovers))?;
     let served = serve_agent(backend, socket_dir, &leftovers);
@@ -173,6 +175,7 @@ fn serve_agent(
         &socket_dir.agent(),
         "another sshure agent",
     )?;
+    listening::remove_dead_terminal_sockets(&socket_dir);
     // Raised first, so a backend sshure starts has it too: it holds a
     // connection for each client waiting at a prompt.
     raise_open_file_limit()?;
@@ -193,32 +196,33 @@ fn serve_agent(
         // `net/core/sock.c` `cred_to_ucred`).
         uid: rustix::process::geteuid(),
         spare_descriptor: SpareDescriptor::open()?,
+        askpass: std::env::var_os("SSH_ASKPASS"),
     });
     announce(socket.path())?;
-    let client_socket = ClientSocket::Agent {
-        askpass: std::env::var_os("SSH_ASKPASS").map(Arc::from),
-    };
-    match serve_clients_forever(
+    serve_clients(
         &socket,
         &agent.spare_descriptor,
-        serving(&agent, client_socket),
-    )? {}
+        serving(&agent, ClientSocket::Agent),
+        Until::Never,
+    )?;
+    unreachable!("serving until never ends only with an error")
 }
 
 /// Prints where the agent listens as `ssh-agent -D` does, for a shell to
-/// `eval` (OpenSSH 10.6p2 `ssh-agent.c`, line 2531).
+/// `eval` (OpenSSH 10.6p2 `ssh-agent.c`, line 2531), the path quoted as
+/// `sshure shell-init` quotes it.
 fn announce(socket: &Path) -> anyhow::Result<()> {
-    let path = socket
-        .to_str()
-        .with_context(|| format!("{} is not UTF-8", socket.display()))?;
+    let line = [
+        &b"SSH_AUTH_SOCK="[..],
+        &crate::shell_syntax::quoted(socket.as_os_str(), crate::shell_syntax::Syntax::Sh),
+        b"; export SSH_AUTH_SOCK;\n",
+    ]
+    .concat();
     let mut stdout = std::io::stdout().lock();
-    writeln!(
-        stdout,
-        "SSH_AUTH_SOCK={}; export SSH_AUTH_SOCK;",
-        shell_words::quote(path)
-    )
-    .and_then(|()| stdout.flush())
-    .context("printing the agent's socket")
+    stdout
+        .write_all(&line)
+        .and_then(|()| stdout.flush())
+        .context("printing the agent's socket")
 }
 
 /// Ends the agent when the backend it started exits: every request would
@@ -261,7 +265,7 @@ fn clear_on_signal(leftovers: Arc<Leftovers>) -> anyhow::Result<()> {
 }
 
 /// What serves each client of the socket `socket` says, for the listening
-/// loop (`serve_clients_forever`, `serve_clients_until_hangup`).
+/// loop (`listening::serve_clients`).
 fn serving(
     agent: &Arc<Agent>,
     socket: ClientSocket,
@@ -283,66 +287,25 @@ fn serve(agent: &Arc<Agent>, mut client: UnixStream, socket: &ClientSocket) -> a
     }
     let mut backend = backend::connect(&agent.backend)?;
 
-    // The verdict on removing every key (the person's answer, or a refusal
-    // when nobody could be asked) holds for one remove-all right after it:
-    // `ssh-add -D` sends two remove-all messages, one after the other,
-    // whatever the first got (OpenSSH 10.6p2 `ssh-add.c` `delete_all`). An
-    // allow holds only if the backend lists no keys when checked, as right
-    // after the removal it allowed; keys added before the check, over any
-    // connection, are asked about again. A key added over another
-    // connection between the check and the removal is removed unasked: a
-    // window of one round trip to the backend, which removes a key but
-    // never uses one. Any other message, or a third remove-all, is asked
-    // about again too.
-    let mut removing_all: Option<Verdict> = None;
     // The host keys this connection was bound to for agent forwarding, as
     // the backend accepted them.
     let mut forwarded_from: Vec<HostKey> = Vec::new();
     let mut request = first;
     loop {
-        let handling = message::handling(&request);
-        let earlier_remove_all = match removing_all
-            .take()
-            .filter(|_| matches!(handling, Handling::Confirm(Asked::RemoveAll)))
-        {
-            Some(Verdict::Allow) => {
-                // Counted over a new connection: the client's may have sent
-                // `session-bind@openssh.com`, and then the backend leaves
-                // keys restricted to other hosts out of its list but removes
-                // them with the rest (OpenSSH 10.6p2 `ssh-agent.c`:
-                // `process_request_identities` skips a key
-                // `identity_permitted` refuses; `process_remove_all_identities`
-                // removes every key). A connection that bound no session
-                // sees every key (`identity_permitted`, "local use").
-                let listed = request_identities(&mut backend::connect(&agent.backend)?)?;
-                agent_protocol::identities(&listed)
-                    .is_ok_and(|keys| keys.is_empty())
-                    .then_some(Verdict::Allow)
-            }
-            earlier => earlier,
-        };
-        let to_forward = match handling {
+        let to_forward = match message::handling(&request) {
             Handling::Forward(request) => Ok(request),
             Handling::Refuse(reason) => Err(reason),
             Handling::Confirm(asked) => {
-                let verdict = match earlier_remove_all {
-                    Some(earlier) => earlier,
-                    None => {
-                        let caller = Caller {
-                            stream: &client,
-                            pid: caller_pid,
-                            socket,
-                            forwarded_from: &forwarded_from,
-                        };
-                        let verdict = match confirm(&caller, &mut backend, &asked)? {
-                            Outcome::Answered(verdict) => verdict,
-                            Outcome::CallerGone => return Ok(()),
-                        };
-                        if asked == Asked::RemoveAll {
-                            removing_all = Some(verdict.clone());
-                        }
-                        verdict
-                    }
+                let caller = Caller {
+                    stream: &client,
+                    pid: caller_pid,
+                    socket,
+                    forwarded_from: &forwarded_from,
+                };
+                let askpass = agent.askpass.as_deref();
+                let verdict = match confirm(&caller, askpass, &mut backend, asked)? {
+                    Outcome::Answered(verdict) => verdict,
+                    Outcome::CallerGone => return Ok(()),
                 };
                 match verdict {
                     Verdict::Allow => Ok(request.as_slice().into()),
@@ -392,30 +355,18 @@ fn admit(peer: &peer::Peer, uid: rustix::process::Uid) -> Result<u32, String> {
         .ok_or_else(|| "refusing a client whose process is outside this pid namespace".to_owned())
 }
 
-/// Asks whether `caller` may do what `asked` says.
-fn confirm(caller: &Caller, backend: &mut UnixStream, asked: &Asked) -> anyhow::Result<Outcome> {
-    let action = match asked {
-        Asked::Sign { key_blob } => {
-            key_action(KeyUse::Sign, key_blob, &request_identities(backend)?)
-        }
-        Asked::Remove { key_blob } => {
-            key_action(KeyUse::Remove, key_blob, &request_identities(backend)?)
-        }
-        Asked::RemoveAll => Ok(Action::RemoveAll),
-        Asked::RemoveSmartcard { provider } => Ok(Action::RemoveSmartcard {
-            provider: provider.clone(),
-        }),
-        Asked::Lock => Ok(Action::Lock),
-    };
-    let (named, outcome) = match action {
-        Ok(action) => {
-            let named = logged(&action);
-            let outcome = ask(caller, action)
-                .unwrap_or_else(|reason| Outcome::Answered(Verdict::Refuse(reason)));
-            (named, outcome)
-        }
-        Err(Unasked { named, reason }) => (named, Outcome::Answered(Verdict::Refuse(reason))),
-    };
+/// Asks whether `caller` may do what `asked` says, through `askpass`
+/// (`SSH_ASKPASS`) when no terminal asks.
+fn confirm(
+    caller: &Caller,
+    askpass: Option<&OsStr>,
+    backend: &mut UnixStream,
+    asked: Action<Vec<u8>>,
+) -> anyhow::Result<Outcome> {
+    let (named, action) = described(asked, || request_identities(backend))?;
+    let outcome = action
+        .and_then(|action| ask(caller, askpass, action))
+        .unwrap_or_else(|reason| Outcome::Answered(Verdict::Refuse(reason)));
     // Every refusal names what it was for.
     Ok(match outcome {
         Outcome::Answered(Verdict::Refuse(reason)) => {
@@ -425,68 +376,46 @@ fn confirm(caller: &Caller, backend: &mut UnixStream, asked: &Asked) -> anyhow::
     })
 }
 
-/// What a request about one key asks for.
-#[derive(Debug, Clone, Copy)]
-enum KeyUse {
-    Sign,
-    Remove,
-}
-
-impl KeyUse {
-    fn question(self) -> &'static str {
-        match self {
-            KeyUse::Sign => SIGN_QUESTION,
-            KeyUse::Remove => REMOVE_QUESTION,
-        }
-    }
-
-    fn action(self, key: KeyIdentity) -> Action {
-        match self {
-            KeyUse::Sign => Action::Sign(key),
-            KeyUse::Remove => Action::Remove(key),
-        }
-    }
-}
-
-/// A request refused without asking anyone: what the log names it by, and
-/// why.
-#[derive(Debug, PartialEq, Eq)]
-struct Unasked {
-    named: String,
-    reason: String,
-}
-
-/// The action to ask about for the key in `key_blob`, with its comment
-/// from the backend's list of keys (`answer`, its reply to
-/// `SSH2_AGENTC_REQUEST_IDENTITIES`), or why it is refused
-/// unasked. Such a refusal is named by the key when it can be described
-/// (with no comment if the backend does not list it), else by the question
-/// alone.
-fn key_action(key_use: KeyUse, key_blob: &[u8], answer: &[u8]) -> Result<Action, Unasked> {
-    // The key's comment, or why the key is refused unasked.
-    let listed = agent_protocol::identities(answer).and_then(|keys| {
-        keys.into_iter()
-            .find(|key| key.key_blob == key_blob)
-            .map(|key| key.comment)
-            .ok_or_else(|| "the backend agent does not list this key".to_owned())
-    });
-    let comment = listed.clone().unwrap_or_default();
-    let name = key::name(key_blob).map_err(|reason| Unasked {
-        named: key_use.question().to_owned(),
-        reason,
-    })?;
-    let action = key_use.action(KeyIdentity { comment, name });
-    match listed {
-        Ok(_) => Ok(action),
-        Err(reason) => Err(Unasked {
-            named: logged(&action),
-            reason,
+/// What the log names a request by, and the action to ask about, its key
+/// (if it is about one) described with its comment from the backend's
+/// list of keys (`list_keys`, which gives its reply to
+/// `SSH2_AGENTC_REQUEST_IDENTITIES` and is called only for an action about
+/// a key), or why it is refused unasked. It is named by the action, the
+/// key described with no comment when the backend does not list it, or by
+/// the question alone when the key cannot be described. An error is
+/// `list_keys`'s.
+fn described(
+    asked: Action<Vec<u8>>,
+    list_keys: impl FnOnce() -> anyhow::Result<Vec<u8>>,
+) -> anyhow::Result<(String, Result<Action<KeyIdentity>, String>)> {
+    let question = asked.question();
+    // The key's comment (none for an action about no key), or why the
+    // backend's list does not give one.
+    let listed = match asked.key() {
+        Some(key_blob) => agent_protocol::identities(&list_keys()?).and_then(|keys| {
+            keys.into_iter()
+                .find(|key| &key.key_blob == key_blob)
+                .map(|key| key.comment)
+                .ok_or_else(|| "the backend agent does not list this key".to_owned())
         }),
-    }
+        None => Ok(String::new()),
+    };
+    // A key the backend does not list is described with no comment.
+    let action = asked.try_map_key(|key_blob| {
+        Ok(KeyIdentity {
+            comment: listed.clone().unwrap_or_default(),
+            name: key::name(&key_blob)?,
+        })
+    });
+    Ok(match (action, listed) {
+        (Err(not_described), _) => (question.to_owned(), Err(not_described)),
+        (Ok(action), Err(not_listed)) => (logged(&action), Err(not_listed)),
+        (Ok(action), Ok(_)) => (logged(&action), Ok(action)),
+    })
 }
 
 /// `action` on one line, for the log: its question and what it is about.
-fn logged(action: &Action) -> String {
+fn logged(action: &Action<KeyIdentity>) -> String {
     match action.subject() {
         Some(subject) => format!("{} {}", action.question(), subject.one_line()),
         None => action.question().to_owned(),
@@ -500,22 +429,52 @@ fn request_identities(backend: &mut UnixStream) -> anyhow::Result<Vec<u8>> {
         .context("asking the backend agent for its keys")
 }
 
-/// Asks, as the caller's socket says, whether the caller may take `action`.
-fn ask(caller: &Caller, action: Action) -> Result<Outcome, String> {
+/// Asks whether the caller may take `action`: in the terminal
+/// `ClientSocket::asking_terminal` names, while its wrapper takes
+/// requests; otherwise through `askpass`. The caller's hanging up
+/// withdraws the question.
+fn ask(
+    caller: &Caller,
+    askpass: Option<&OsStr>,
+    action: Action<KeyIdentity>,
+) -> Result<Outcome, String> {
     let ancestry =
         caller::ancestry(caller.pid).map_err(|e| format!("reading the caller's ancestry: {e}"))?;
-    let requested_by = caller::shown_chain(&ancestry, caller.socket.wrapper_pid())
-        .into_iter()
-        .map(caller::command_line)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("reading the callers' command lines: {e}"))?;
-    let request = ConfirmRequest {
-        action,
-        requested_by,
-        forwarded_from: caller.forwarded_from.to_vec(),
-    }
-    .shown();
-    caller.socket.ask(&request, caller.stream)
+    // The request as `wrapper` (the asking terminal's, if any) shows it,
+    // built before a stream is opened, since the wrapper waits only
+    // briefly for a request once it has the stream (`terminal_protocol`'s
+    // REQUEST_TRANSFER_TIMEOUT), and reading command lines can take longer.
+    let request_for = |wrapper: Option<u32>| -> Result<_, String> {
+        let requested_by = caller::shown_chain(&ancestry, wrapper)
+            .into_iter()
+            .map(caller::command_line)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("reading the callers' command lines: {e}"))?;
+        Ok(ConfirmRequest {
+            action: action.clone(),
+            requested_by,
+            forwarded_from: caller.forwarded_from.to_vec(),
+        }
+        .shown())
+    };
+    let no_terminal = match caller.socket.asking_terminal(&ancestry) {
+        Ok(terminal) => {
+            let request = request_for(Some(terminal.wrapper_pid))?;
+            match terminal.open_request() {
+                Ok(stream) => return stream.ask(&request, caller.stream),
+                Err(e) => {
+                    let no_terminal = NoTerminal::WrapperNotTaking(e);
+                    eprintln!(
+                        "sshure: asking process {} through the askpass: {no_terminal}",
+                        caller.pid
+                    );
+                    no_terminal
+                }
+            }
+        }
+        Err(no_terminal) => no_terminal,
+    };
+    askpass::ask(askpass, &no_terminal, &request_for(None)?, caller.stream)
 }
 
 #[cfg(test)]
@@ -523,6 +482,7 @@ mod tests {
     use super::*;
     use crate::agent_protocol::ssh_string as string;
     use crate::agent_protocol::tests::identities_answer;
+    use terminal::tests::made_up_terminal;
 
     #[test]
     fn only_a_visible_client_of_this_user_is_admitted() {
@@ -543,10 +503,29 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_asks_only_the_clients_its_wrapper_started() {
+        let terminal = ClientSocket::Terminal(Arc::new(made_up_terminal(30)));
+        assert!(matches!(
+            ClientSocket::Agent.asking_terminal(&[40, 30, 1]),
+            Err(NoTerminal::AgentSocket)
+        ));
+        assert!(matches!(
+            terminal.asking_terminal(&[40, 30, 1]),
+            Ok(asking) if asking.wrapper_pid == 30
+        ));
+        assert!(matches!(
+            terminal.asking_terminal(&[40, 20, 1]),
+            Err(NoTerminal::NotStartedByWrapper)
+        ));
+    }
+
+    #[test]
     fn a_listed_key_is_asked_about_with_its_comment() {
         let blob = ed25519_blob();
         let listed = identities_answer(&[(&blob, "demo@laptop")]);
-        let Ok(Action::Sign(key)) = key_action(KeyUse::Sign, &blob, &listed) else {
+        let (_, Ok(Action::Sign(key))) =
+            described(Action::Sign(blob.clone()), || Ok(listed)).unwrap()
+        else {
             panic!("not asked about");
         };
         assert_eq!(key.comment, "demo@laptop");
@@ -557,24 +536,30 @@ mod tests {
     fn a_key_the_backend_does_not_list_is_refused_unasked_by_name() {
         let blob = ed25519_blob();
         let listed = identities_answer(&[(&[1, 2], "other")]);
-        let refusal = key_action(KeyUse::Remove, &blob, &listed).unwrap_err();
+        let (named, refusal) = described(Action::Remove(blob), || Ok(listed)).unwrap();
         assert!(
-            refusal
-                .named
-                .starts_with("Remove this SSH key from the agent? Key ED25519 SHA256:"),
-            "{refusal:?}"
+            named.starts_with("Remove this SSH key from the agent? Key ED25519 SHA256:"),
+            "{named}"
         );
-        assert_eq!(refusal.reason, "the backend agent does not list this key");
+        assert_eq!(
+            refusal.unwrap_err(),
+            "the backend agent does not list this key"
+        );
     }
 
     #[test]
     fn a_key_that_cannot_be_described_is_refused_by_its_question() {
         let listed = identities_answer(&[]);
-        let refusal = key_action(KeyUse::Sign, &[3, 4], &listed).unwrap_err();
-        assert_eq!(refusal.named, "Allow use of SSH key?");
-        assert!(
-            refusal.reason.starts_with("the key is not valid"),
-            "{refusal:?}"
-        );
+        let (named, refusal) = described(Action::Sign(vec![3, 4]), || Ok(listed)).unwrap();
+        assert_eq!(named, "Allow use of SSH key?");
+        let reason = refusal.unwrap_err();
+        assert!(reason.starts_with("the key is not valid"), "{reason}");
+    }
+
+    #[test]
+    fn an_action_about_no_key_is_asked_without_listing_keys() {
+        let (named, action) = described(Action::Lock, || panic!("the keys were listed")).unwrap();
+        assert_eq!(named, Action::<KeyIdentity>::Lock.question());
+        assert!(matches!(action, Ok(Action::Lock)));
     }
 }

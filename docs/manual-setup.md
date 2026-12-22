@@ -51,12 +51,32 @@
    To keep a backend you run yourself, use
    `--backend-socket <its socket>` in place of `--backend`.
 
-3. Point your programs at sshure: in your shell's profile, put
-   `export SSH_AUTH_SOCK="$(sshure session-socket)"` (fish:
-   `set -gx SSH_AUTH_SOCK (sshure session-socket)`). The command prints
-   `$XDG_RUNTIME_DIR/sshure/agent.sock`, but keeps a wrapped terminal's
-   own socket, which `sshure wrap` set before the shell read its profile,
-   and an agent forwarded into an SSH session (`ssh -A`).
+3. Point your programs at sshure: early in your shell's startup files
+   (bash: `~/.bash_profile` if it exists, else `~/.profile`, since a
+   login bash reads only the first of `~/.bash_profile`, `~/.bash_login`
+   and `~/.profile` it finds; zsh: `~/.zshenv`; fish: `config.fish`),
+   put
+
+   ```sh
+   eval "$(sshure shell-init bash)"               # bash; zsh: shell-init zsh
+   ```
+
+   ```fish
+   eval (sshure shell-init fish | string collect)
+   ```
+
+   For nushell, in `config.nu`:
+
+   ```nu
+   let sshure_socket = (^sshure session-socket)
+   if ($sshure_socket | is-empty) { hide-env -i SSH_AUTH_SOCK } else { $env.SSH_AUTH_SOCK = $sshure_socket }
+   ```
+
+   Each sets
+   `SSH_AUTH_SOCK` to `$XDG_RUNTIME_DIR/sshure/agent.sock`, but keeps a
+   wrapped terminal's own socket, which `sshure wrap` set before the shell
+   read its startup files, and an agent forwarded into an SSH session
+   (`ssh -A`).
    Turn off any other agent that sets `SSH_AUTH_SOCK` (a desktop
    keyring's SSH agent, GnuPG's SSH support).
 
@@ -81,11 +101,39 @@
    requests are asked about in the askpass window.
 
 4. Start your terminals inside `sshure wrap`, as the README describes,
-   or have your shell do it: source `shell/sshure.sh` (bash, zsh) or
-   `shell/sshure.fish` from this repository early in your shell's
-   interactive setup, with `@sshure@` replaced by the binary's path.
+   or have your shell do it: use these lines in place of step 3's, as
+   the first lines of your startup files, since the shell starts again
+   before the lines after them run:
+
+   - bash: first in the login file step 3 names (`~/.bash_profile` or
+     `~/.profile`), and first in `~/.bashrc` (for shells that are not
+     login shells);
+   - zsh: first in `~/.zshenv`;
+   - fish: first in `config.fish`.
+
+   ```sh
+   eval "$(sshure shell-init bash --wrap $$)"     # zsh: shell-init zsh
+   ```
+
+   ```fish
+   eval (sshure shell-init fish --wrap $fish_pid | string collect)
+   ```
+
+   It starts the shell again inside `sshure wrap` when it is interactive
+   on a terminal that is not wrapped yet, and otherwise sets
+   `SSH_AUTH_SOCK` as in step 3. A login shell starts again as a login
+   shell, so your login files after the line run once, inside the
+   wrapper. What the shell reads before the line runs twice: system
+   files such as `/etc/profile`, and fish's `conf.d` snippets; keep
+   anything that should run once out of those. A login shell
+   on a text console (`/dev/tty1` and so on) is not wrapped: a desktop
+   started from there would ask on a console you no longer see. A shell
+   started to run a command or an rcfile (`bash -c ...`, `nix develop`)
+   is left as it is.
    `sshure wrap` wraps a terminal when its input and output are the same
    terminal, with a size of at least one row and one column, and
-   `XDG_RUNTIME_DIR` is set to an absolute path. Otherwise (as under
+   `XDG_RUNTIME_DIR` is an absolute path to a directory only you can
+   use (mode 0700), and `TERM` is set and not `dumb`. Otherwise (as under
    `su -` or on a serial console), or without `sshure agent` running, it
-   warns and runs the shell without prompts.
+   warns and runs the shell without prompts; the shell lines leave a
+   `dumb` terminal unwrapped without a warning.

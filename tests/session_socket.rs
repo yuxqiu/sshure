@@ -1,9 +1,11 @@
-//! `sshure session-socket` as a shell's startup runs it: what it prints,
-//! and when it says why it prints nothing.
+//! `sshure session-socket` and `sshure shell-init` as a shell's startup
+//! runs them: what they print, and when they say why.
 
 mod common;
 
 use std::process::Command;
+
+use sshure::socket_dir::SocketDir;
 
 /// Runs it with only `env` in its environment: (standard output, standard
 /// error).
@@ -59,9 +61,59 @@ fn without_a_runtime_dir_a_person_at_a_terminal_is_told_why() {
 
 #[test]
 fn with_a_runtime_dir_the_agents_socket_is_printed() {
-    let (stdout, stderr) = session_socket(&[("XDG_RUNTIME_DIR", "/made-up/runtime")]);
+    use std::os::unix::fs::PermissionsExt;
+    let runtime_dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(runtime_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let runtime = runtime_dir.path().to_str().unwrap();
+    let (stdout, stderr) = session_socket(&[("XDG_RUNTIME_DIR", runtime)]);
     assert_eq!(
         (stdout.as_str(), stderr.as_str()),
-        ("/made-up/runtime/sshure/agent.sock", "")
+        (
+            SocketDir::in_runtime_dir(runtime_dir.path())
+                .agent()
+                .to_str()
+                .unwrap(),
+            ""
+        )
     );
+}
+
+#[test]
+fn a_runtime_dir_other_users_can_use_is_not_used() {
+    use std::os::unix::fs::PermissionsExt;
+    let runtime_dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(runtime_dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let runtime = runtime_dir.path().to_str().unwrap();
+    let (stdout, _) = session_socket(&[("XDG_RUNTIME_DIR", runtime)]);
+    assert_eq!(stdout, "");
+}
+
+/// A shell `sshure shell-init --wrap` cannot read (a process gone, here)
+/// still gets the line setting `SSH_AUTH_SOCK`.
+#[test]
+fn shell_init_that_cannot_read_the_shell_still_sets_the_socket() {
+    use std::os::unix::fs::PermissionsExt;
+    let runtime_dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(runtime_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut gone = Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sshure"))
+        .args(["shell-init", "bash", "--wrap", &gone.id().to_string()])
+        .env_clear()
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "export SSH_AUTH_SOCK='{}'\n",
+            SocketDir::in_runtime_dir(runtime_dir.path())
+                .agent()
+                .display()
+        )
+    );
+    // Standard error is not a terminal here, as under cron: nothing is
+    // said.
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
 }

@@ -9,30 +9,67 @@
 let
   inherit (pkgs) lib;
   home = homeWith { };
-  # Two agents define the string `sshAuthSock.initialization.bash`
-  # differently, which throws when it is read (nixpkgs `lib/options.nix`,
-  # `mergeEqualOption`, "conflicting definition values"): another agent
-  # fails with sshure on and evaluates with it off.
-  evaluates =
-    config: (builtins.tryEval (builtins.seq config.sshAuthSock.initialization.bash true)).success;
-  withOtherAgent = sshureOn: {
-    services.yubikey-agent.enable = true;
+  # Another agent that sets SSH_AUTH_SOCK fails the module's assertion with
+  # sshure on, and passes with it off. Home Manager's `config` throws on a
+  # failed assertion when any of it is read.
+  refused = config: !(builtins.tryEval (builtins.seq config.home.username true)).success;
+  withOtherAgent = agent: sshureOn: {
+    services.${agent}.enable = true;
     services.sshure.enable = lib.mkForce sshureOn;
   };
+  # The startup lines docs/manual-setup.md shows are the module's, made
+  # by the same function, with `sshure` on PATH.
+  startupLine = import ./startup-line.nix { inherit lib; };
+  manualSetup = builtins.readFile ../docs/manual-setup.md;
+  # Each line on its own, as the manual indents them in a list.
+  shownInManual =
+    args:
+    lib.all (line: lib.hasInfix line manualSetup) (
+      lib.splitString "\n" (startupLine ({ sshure = "sshure"; } // args))
+    );
+  manualLinesChecked =
+    shownInManual {
+      shell = "nu";
+      wrap = false;
+    }
+    && lib.all shownInManual (
+      lib.cartesianProduct {
+        shell = [
+          "bash"
+          "fish"
+        ];
+        wrap = [
+          false
+          true
+        ];
+      }
+    );
   homeChecked =
-    assert !evaluates (homeWith (withOtherAgent true));
-    assert evaluates (homeWith (withOtherAgent false));
+    assert manualLinesChecked;
+    assert refused (homeWith (withOtherAgent "yubikey-agent" true));
+    assert !refused (homeWith (withOtherAgent "yubikey-agent" false));
+    assert refused (homeWith (withOtherAgent "ssh-agent" true));
+    assert !refused (homeWith (withOtherAgent "ssh-agent" false));
+    assert !refused home;
     # SSH_AUTH_SOCK reaches systemd and D-Bus too.
     assert home.systemd.user.services ? set-SSH_AUTH_SOCK;
-    assert lib.hasInfix "/bin/sshure wrap --"
-      (homeWith {
-        services.sshure.shellHook = true;
-      }).programs.zsh.initContent;
-    assert !lib.hasInfix "/bin/sshure wrap --" home.programs.zsh.initContent;
+    # Only `shellHook` wraps, from the first startup file each shell reads.
     assert
+      let
+        hooked = homeWith { services.sshure.shellHook = true; };
+        lines = shells: [
+          shells.programs.bash.profileExtra
+          shells.programs.zsh.envExtra
+          shells.programs.fish.shellInit
+        ];
+      in
+      lib.all (lib.hasInfix " --wrap ") (lines hooked ++ [ hooked.programs.bash.bashrcExtra ])
+      && !lib.any (lib.hasInfix " --wrap ") (lines home ++ [ home.programs.bash.bashrcExtra ]);
+    assert home.warnings == [ ];
+    assert lib.any (lib.hasPrefix "services.sshure.shellHook is on, but Home Manager manages none")
       (homeWith {
         services.sshure.shellHook = true;
-      }).warnings != [ ];
+      }).warnings;
     assert
       (homeWith {
         services.sshure.shellHook = true;
@@ -40,6 +77,8 @@ let
       }).warnings == [ ];
     home;
 in
+# Every check `nix flake check` and CI run, each described here once; other
+# docs point here rather than list them.
 {
   # Building the package runs the test suite.
   default = sshure;
@@ -118,9 +157,55 @@ in
         touch $out
       '';
 
+  # With `shellHook`, a login bash, zsh and fish started as a login program
+  # starts them run their login startup once, inside the wrapper (each
+  # prints `login:` and its wrapped terminal there, then ends).
+  login-startup =
+    let
+      loginLine = ''echo "login:$SSHURE_WRAPPED_TTY"'';
+      hooked = homeWith {
+        services.sshure.shellHook = true;
+        programs.bash = {
+          enable = true;
+          profileExtra = loginLine;
+          bashrcExtra = lib.mkAfter ''if [ -n "$SSHURE_WRAPPED_TTY" ]; then exit; fi'';
+        };
+        programs.zsh = {
+          enable = true;
+          # .zlogin, the last file a login zsh reads.
+          loginExtra = ''
+            ${loginLine}
+            if [[ -n $SSHURE_WRAPPED_TTY ]]; then exit; fi
+          '';
+        };
+        programs.fish = {
+          enable = true;
+          loginShellInit = loginLine;
+          # `exit` in config.fish only ends the file (fish's `exit` doc).
+          interactiveShellInit = lib.mkAfter ''
+            if set -q SSHURE_WRAPPED_TTY; kill -HUP $fish_pid; end
+          '';
+        };
+      };
+    in
+    pkgs.runCommand "sshure-login-startup"
+      {
+        nativeBuildInputs = [
+          pkgs.util-linux
+          pkgs.bash
+          pkgs.zsh
+          pkgs.fish
+          pkgs.coreutils
+        ];
+      }
+      ''
+        sh ${./check-login-startup.sh} ${hooked.home-files}
+        touch $out
+      '';
+
   # The startup code Home Manager writes for sshure sets SSH_AUTH_SOCK
   # right in bash, fish and nushell, with this package's `sshure
-  # session-socket`.
+  # shell-init` and, in nushell, `sshure session-socket`.
   session-socket =
     pkgs.runCommand "sshure-session-socket"
       {
@@ -140,7 +225,7 @@ in
 
   # The Home Manager module makes a user service that runs this package's
   # agent in front of OpenSSH's ssh-agent, with an askpass that finds the
-  # desktop's display, points SSH_AUTH_SOCK at it, and conflicts with another
+  # desktop's display, points SSH_AUTH_SOCK at it, and refuses another
   # agent that sets SSH_AUTH_SOCK (the asserts above, checked when this is
   # evaluated).
   modules =

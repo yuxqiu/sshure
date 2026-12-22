@@ -14,7 +14,7 @@
   toolchain,
 }:
 let
-  # What the tests run: `less`, `sh`, the shells the shell hooks are for,
+  # What the tests run: `less`, `sh`, the shells `sshure shell-init` is for,
   # `ssh-agent` and `ssh-keygen`. The dev shell (flake.nix) takes the same.
   testTools = [
     less

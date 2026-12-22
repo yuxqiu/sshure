@@ -31,9 +31,9 @@ impl vte::Perform for BoundaryFlag {
         self.sequence_ended();
     }
     fn execute(&mut self, byte: u8) {
-        // CAN and SUB cancel any sequence (vte 0.15.0 `src/lib.rs`,
-        // `anywhere`); other controls finish only themselves.
-        if matches!(byte, 0x18 | 0x1a) || !self.in_sequence {
+        // CAN and SUB cancel any sequence; other controls finish only
+        // themselves.
+        if matches!(byte, CANCEL | SUBSTITUTE) || !self.in_sequence {
             self.sequence_ended();
         }
     }
@@ -64,6 +64,10 @@ const MAX_HELD_BYTES: usize = 16 * 1024 * 1024;
 /// CAN, which ends any escape sequence or string where it stands (ECMA-48
 /// 8.3.6; vte 0.15.0 and libghostty-vt 1.1.0 `parse_table.zig`, "anywhere").
 const CANCEL: u8 = 0x18;
+
+/// SUB, which ends any escape sequence or string as CAN does (vte 0.15.0
+/// `src/lib.rs`, libghostty-vt 1.1.0 `parse_table.zig`, "anywhere").
+const SUBSTITUTE: u8 = 0x1a;
 
 /// Splits a byte stream at the end of its last finished character or escape
 /// sequence. A sequence the parser drops without dispatching (an overlong

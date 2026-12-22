@@ -70,6 +70,12 @@ fn a_prompt_over_a_full_screen_program() {
         .expect("set SSHURE_CHECK_COMMAND to the program to wrap");
     let command = shell_words::split(&command).expect("SSHURE_CHECK_COMMAND parses as words");
     let runtime_dir = tempfile::tempdir().unwrap();
+    // The wrapper uses a runtime directory only this user can use.
+    std::fs::set_permissions(
+        runtime_dir.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
     let agent = StandInAgent::listen(runtime_dir.path());
     let pty = native_pty_system().openpty(pty_size(40, 120)).unwrap();
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_sshure"));

@@ -1,6 +1,6 @@
-//! The desktop confirmation window, for clients of the agent's own socket
-//! (not a wrapped terminal's): run
-//! `$SSH_ASKPASS` as OpenSSH's `ssh-agent` does for a key added with `-c`.
+//! The desktop confirmation window, for every client no terminal asks
+//! (`NoTerminal`): run `$SSH_ASKPASS` as OpenSSH's `ssh-agent` does for a
+//! key added with `-c`.
 
 use std::ffi::OsStr;
 use std::io::Read;
@@ -12,6 +12,34 @@ use crate::poll::{self, Awaited};
 use crate::shown_text::{Kept, cut};
 use crate::terminal_protocol::{CHAIN_LABEL, ShownRequest, Verdict};
 
+/// Why a request is asked through the askpass rather than in a terminal;
+/// displayed, the start of the reason it is refused without one.
+#[derive(Debug)]
+pub enum NoTerminal {
+    /// The client came to the agent's own socket.
+    AgentSocket,
+    /// The client came to a terminal's socket, but that terminal's wrapper
+    /// did not start it (`caller::started_by`).
+    NotStartedByWrapper,
+    /// The terminal's wrapper could not take the request: it is ending or
+    /// gone, or no stream could be made for it.
+    WrapperNotTaking(std::io::Error),
+}
+
+impl std::fmt::Display for NoTerminal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AgentSocket => f.write_str("the client came to the agent's own socket"),
+            Self::NotStartedByWrapper => {
+                f.write_str("the client was not started by the terminal whose socket it used")
+            }
+            Self::WrapperNotTaking(e) => {
+                write!(f, "the terminal's wrapper could not take the request ({e})")
+            }
+        }
+    }
+}
+
 /// Asks through `askpass` (the value of `SSH_ASKPASS`, if set), and waits,
 /// with no time limit, for its answer or for `caller` to hang up. A caller
 /// that hangs up first takes the window down: the askpass is killed, so a
@@ -19,12 +47,11 @@ use crate::terminal_protocol::{CHAIN_LABEL, ShownRequest, Verdict};
 /// An error is the reason the request is refused unanswered.
 pub fn ask(
     askpass: Option<&OsStr>,
+    no_terminal: &NoTerminal,
     request: &ShownRequest,
     caller: &UnixStream,
 ) -> Result<Outcome, String> {
-    let askpass = askpass.ok_or_else(|| {
-        "the client came to the agent's own socket, not a wrapped terminal's, and SSH_ASKPASS is not set".to_owned()
-    })?;
+    let askpass = askpass.ok_or_else(|| format!("{no_terminal}, and SSH_ASKPASS is not set"))?;
     let shown_name = askpass.to_string_lossy();
     let mut child = command(askpass, &message(request))
         .spawn()
@@ -169,7 +196,7 @@ fn verdict(status: ExitStatus, output: &[u8]) -> Verdict {
 mod tests {
     use super::*;
     use crate::terminal_protocol::tests::made_up_request;
-    use crate::terminal_protocol::{Action, REMOVE_QUESTION, SIGN_QUESTION};
+    use crate::terminal_protocol::{Action, KeyIdentity};
     use std::os::unix::process::ExitStatusExt;
 
     /// A wait status for a normal exit with `code` (wait(2): the code is in
@@ -219,17 +246,21 @@ mod tests {
     #[test]
     fn the_message_starts_with_a_line_a_qt_askpass_takes_as_plain_text() {
         let request = request("<b>demo</b>", &["<font size=1>ssh", "&lt;host&gt;"]);
-        assert_eq!(message(&request).lines().next(), Some(SIGN_QUESTION));
-        for question in [
-            SIGN_QUESTION,
-            REMOVE_QUESTION,
-            Action::RemoveAll.question(),
+        assert_eq!(
+            message(&request).lines().next(),
+            Some(request.action.question())
+        );
+        let key = || crate::terminal_protocol::tests::made_up_key("demo@laptop");
+        let actions: [Action<KeyIdentity>; 5] = [
+            Action::Sign(key()),
+            Action::Remove(key()),
+            Action::RemoveAll,
             Action::RemoveSmartcard {
                 provider: String::new(),
-            }
-            .question(),
-            Action::Lock.question(),
-        ] {
+            },
+            Action::Lock,
+        ];
+        for question in actions.iter().map(Action::question) {
             assert!(!question.contains(['<', '&', '\n']), "{question}");
         }
     }
@@ -291,7 +322,12 @@ mod tests {
         // over the kernel's limit would fail to start it instead.
         let (caller, _caller_end) = UnixStream::pair().unwrap();
         assert!(matches!(
-            ask(Some(OsStr::new("true")), &request, &caller),
+            ask(
+                Some(OsStr::new("true")),
+                &NoTerminal::AgentSocket,
+                &request,
+                &caller
+            ),
             Ok(Outcome::Answered(Verdict::Allow))
         ));
     }
@@ -304,6 +340,7 @@ mod tests {
         assert!(matches!(
             ask(
                 Some(OsStr::new("true")),
+                &NoTerminal::AgentSocket,
                 &request("demo@laptop", &["ssh"]),
                 &caller
             ),
@@ -314,6 +351,14 @@ mod tests {
     #[test]
     fn without_ssh_askpass_the_request_is_refused() {
         let (caller, _caller_end) = UnixStream::pair().unwrap();
-        assert!(ask(None, &request("demo@laptop", &["ssh"]), &caller).is_err());
+        assert!(
+            ask(
+                None,
+                &NoTerminal::AgentSocket,
+                &request("demo@laptop", &["ssh"]),
+                &caller
+            )
+            .is_err()
+        );
     }
 }

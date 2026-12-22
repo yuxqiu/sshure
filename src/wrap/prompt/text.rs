@@ -29,25 +29,15 @@ pub(super) fn char_columns(c: char) -> usize {
 
 /// The columns `text` takes, counted one character at a time
 /// ([`char_columns`]). Every string in the prompt is measured this way, as
-/// `fit` and `wrap` cut it, so its rows always agree in width.
+/// [`fit`] and [`wrap`] cut it, so its rows always agree in width.
 pub(super) fn columns(text: &str) -> usize {
     text.chars().map(char_columns).sum()
 }
 
-/// Cuts `text` to at most `width` columns, ending in "…" when cut.
-pub(super) fn fit(text: &str, width: usize) -> String {
-    cut(text, width, char_columns, Kept::Start)
-}
-
-/// The end of `text` in at most `width` columns, after "…" when cut.
-pub(super) fn ending(text: &str, width: usize) -> String {
-    cut(text, width, char_columns, Kept::End)
-}
-
-/// The start and end of `text` in at most `width` columns, with "…"
-/// between them when cut.
-pub(super) fn both_ends(text: &str, width: usize) -> String {
-    cut(text, width, char_columns, Kept::StartAndEnd)
+/// The `kept` part of `text` in at most `width` columns, with "…" where it
+/// was cut.
+pub(super) fn fit(text: &str, width: usize, kept: Kept) -> String {
+    cut(text, width, char_columns, kept)
 }
 
 /// Splits `text` into rows of at most `width` columns, breaking after a
@@ -96,11 +86,8 @@ mod tests {
     fn a_cut_text_stays_within_its_width() {
         let text = "deploy@example.org";
         for width in 0..=columns(text) {
-            for cut in [
-                fit(text, width),
-                ending(text, width),
-                both_ends(text, width),
-            ] {
+            for kept in [Kept::Start, Kept::End, Kept::StartAndEnd] {
+                let cut = fit(text, width, kept);
                 assert!(columns(&cut) <= width, "{width}: {cut:?}");
             }
         }

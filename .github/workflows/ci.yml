@@ -1,13 +1,7 @@
 name: CI
 
-# `nix flake check` is the single source of truth: the package build with
-# every test (unit tests, and integration tests that drive `sshure wrap`
-# under a pty and `sshure agent` in front of a real ssh-agent), Clippy with
-# warnings denied, rustfmt, the check that the libghostty-vt release
-# nix/package.nix fetches is the one the locked bindings name, the check
-# that release.yml builds with the flake's Zig, the Home Manager module,
-# and its startup code in bash, fish and nushell (session-socket;
-# nix/checks.nix).
+# `nix flake check` is the single source of truth: every check in
+# nix/checks.nix, each described there.
 
 on:
   # One list for both, as a YAML anchor (supported by GitHub Actions since
@@ -17,13 +11,14 @@ on:
     paths: &paths
       - "src/**"
       - "tests/**"
-      - "shell/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - "flake.nix"
       - "flake.lock"
       - "nix/**"
+      # Read by checks.modules.
+      - "docs/manual-setup.md"
       - ".github/workflows/ci.yml"
       - ".github/workflows/release.yml"
   pull_request:

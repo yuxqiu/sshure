@@ -24,6 +24,33 @@ use sshure::agent_protocol;
 use sshure::socket_dir::SocketDir;
 use sshure::terminal_protocol::{self, Action, ConfirmRequest, KeyIdentity, KeyName};
 
+/// Where the tests' runtime directory inside `dir` is (`runtime_dir`
+/// makes it).
+pub fn runtime_dir_path(dir: &Path) -> PathBuf {
+    dir.join("runtime")
+}
+
+/// A runtime directory inside `dir`, only this user can use, as sshure
+/// requires.
+pub fn runtime_dir(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let runtime_dir = runtime_dir_path(dir);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&runtime_dir)
+        .unwrap();
+    runtime_dir
+}
+
+/// `snippet` with `{tty}` and `{wrapper}` replaced by the names of the
+/// variables that mark a wrapped terminal (`sshure::wrapped_terminal`).
+pub fn with_marks(snippet: &str) -> String {
+    use sshure::wrapped_terminal::{WRAPPED_TTY_VARIABLE, WRAPPER_PID_VARIABLE};
+    snippet
+        .replace("{tty}", WRAPPED_TTY_VARIABLE)
+        .replace("{wrapper}", WRAPPER_PID_VARIABLE)
+}
+
 /// The terminal's side of the pty: keys typed, and the terminal's replies
 /// to queries, which libghostty-vt hands to this as it takes in output
 /// (default replies, such as `CSI ? 62 ; 22 c` to `CSI c`).
@@ -135,19 +162,30 @@ impl Screen {
         self.terminal.borrow_mut().resize(cols, rows, 0, 0).unwrap();
     }
 
-    /// The text on screen: rows joined by newlines, trailing blanks trimmed.
+    /// The text in the scrollback and on screen (libghostty-vt formats the
+    /// whole page list): rows joined by newlines, trailing blanks trimmed.
     pub fn contents(&self) -> String {
         self.formatted(Format::Plain, Extras::NONE)
     }
 
-    /// The screen and the state the wrapper's repaint restores, as escape
-    /// sequences. Character sets are left out: libghostty-vt records G0
-    /// after `ESC ( B` apart from its default although both print alike.
+    /// The screen and the terminal state a prompt must leave as it found
+    /// it, as escape sequences: everything a program could notice (modes,
+    /// scroll region, tab stops, keyboard modes, cursor and pen, the open
+    /// hyperlink, protection, kitty keyboard flags). The palette is the
+    /// user's and no prompt changes the working directory. Character sets
+    /// are left out: libghostty-vt records G0 after `ESC ( B` apart from
+    /// its default although both print alike.
     pub fn state(&self) -> String {
-        self.formatted(
-            Format::Vt,
-            sshure::wrap::REPAINTED_EXTRAS.difference(Extras::CHARSETS),
-        )
+        const STATE: Extras = Extras::MODES
+            .union(Extras::SCROLLING_REGION)
+            .union(Extras::TABSTOPS)
+            .union(Extras::KEYBOARD)
+            .union(Extras::CURSOR)
+            .union(Extras::STYLE)
+            .union(Extras::HYPERLINK)
+            .union(Extras::PROTECTION)
+            .union(Extras::KITTY_KEYBOARD);
+        self.formatted(Format::Vt, STATE)
     }
 
     pub fn alternate_screen(&self) -> bool {
@@ -225,7 +263,7 @@ pub fn wait_within(
 pub struct Wrapped {
     pub screen: Screen,
     pub child: Box<dyn Child + Send + Sync>,
-    _master: Box<dyn MasterPty + Send>,
+    master: Box<dyn MasterPty + Send>,
 }
 
 impl Wrapped {
@@ -280,7 +318,7 @@ impl Wrapped {
                 80,
             ),
             child,
-            _master: pty.master,
+            master: pty.master,
         }
     }
 
@@ -288,12 +326,28 @@ impl Wrapped {
         self.screen.type_keys(keys);
     }
 
+    /// Resizes the test terminal as a person resizing its window would:
+    /// the screen read back takes the size, and the kernel signals the
+    /// wrapper (SIGWINCH). The screen goes first, so output drawn for the
+    /// new size is read at that size.
+    pub fn resize(&self, rows: u16, cols: u16) {
+        self.screen.resize(rows, cols);
+        self.master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+    }
+
     /// The test pty's terminal settings, which the wrapper sets for the
     /// terminal it runs in. On Linux the master reports its other side's
     /// (Linux 6.18 `drivers/tty/tty_ioctl.c`, `tty_mode_ioctl`).
     pub fn terminal_settings(&self) -> rustix::termios::Termios {
         use std::os::fd::BorrowedFd;
-        let master = self._master.as_raw_fd().unwrap();
+        let master = self.master.as_raw_fd().unwrap();
         // SAFETY: the master stays open for as long as `self` lives.
         rustix::termios::tcgetattr(unsafe { BorrowedFd::borrow_raw(master) }).unwrap()
     }
@@ -316,19 +370,17 @@ impl Wrapped {
     /// `reader.rs` and `input/decode.rs` `enqueue_event`). Then takes in
     /// the rest of its output (`Screen::read_to_end`).
     pub fn wait_for_exit(&mut self) -> portable_pty::ExitStatus {
-        let mut status = None;
         let (child, screen) = (&mut self.child, &self.screen);
-        wait_for(
+        let status = wait_for_exit(
             "the wrapper to exit",
             || {
                 screen.catch_up();
-                status = child.try_wait().unwrap();
-                status.is_some()
+                child.try_wait().unwrap()
             },
             || screen.contents(),
         );
         screen.read_to_end();
-        status.expect("wait_for returns once the process has exited")
+        status
     }
 
     pub fn wait_for_screen(&self, what: &str, holds: impl Fn(&Screen) -> bool) {
@@ -344,8 +396,13 @@ impl Wrapped {
 }
 
 /// Waits up to `DEADLINE` for a process to exit; how it exited. `try_wait`
-/// is its `try_wait`, giving the exit status once there is one.
-pub fn wait_for_exit<S>(what: &str, mut try_wait: impl FnMut() -> Option<S>) -> S {
+/// is its `try_wait`, giving the exit status once there is one; `shown` is
+/// what a timeout shows (`wait_for`).
+pub fn wait_for_exit<S>(
+    what: &str,
+    mut try_wait: impl FnMut() -> Option<S>,
+    shown: impl Fn() -> String,
+) -> S {
     let mut status = None;
     wait_for(
         what,
@@ -353,14 +410,14 @@ pub fn wait_for_exit<S>(what: &str, mut try_wait: impl FnMut() -> Option<S>) -> 
             status = try_wait();
             status.is_some()
         },
-        String::new,
+        shown,
     );
     status.expect("wait_for returns once the process has exited")
 }
 
 /// `wait_for_exit` for a process in a test pty.
 pub fn wait_for_child(child: &mut dyn Child, what: &str) -> portable_pty::ExitStatus {
-    wait_for_exit(what, || child.try_wait().unwrap())
+    wait_for_exit(what, || child.try_wait().unwrap(), String::new)
 }
 
 /// Stands in for `sshure agent` towards a wrapper: listens at the agent's
@@ -370,7 +427,8 @@ pub fn wait_for_child(child: &mut dyn Child, what: &str) -> portable_pty::ExitSt
 pub struct StandInAgent {
     registered: Receiver<UnixStream>,
     channel: std::sync::OnceLock<UnixStream>,
-    /// The terminal socket the wrapper is told about; nothing listens there.
+    /// The terminal socket the wrapper is told about: its file is there, as
+    /// the agent's is, but nothing listens on it.
     pub terminal_socket: PathBuf,
 }
 
@@ -381,6 +439,7 @@ impl StandInAgent {
         let listener = UnixListener::bind(socket_dir.agent()).unwrap();
         // A made-up agent pid and number.
         let terminal_socket = socket_dir.terminal(0, 0);
+        drop(UnixListener::bind(&terminal_socket).unwrap());
         let reply = terminal_protocol::terminal_registered(&terminal_socket);
         let (sender, registered) = mpsc::channel();
         thread::spawn(move || {

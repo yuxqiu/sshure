@@ -4,7 +4,7 @@ use base64ct::{Base64Unpadded, Encoding};
 use sha2::{Digest, Sha256};
 use ssh_encoding::{Decode, Encode};
 
-use super::key_type;
+use super::key_type::{self, KeyForm};
 use crate::terminal_protocol::KeyName;
 
 /// The suffix OpenSSH gives certificate types (`PROTOCOL.certkeys`); a type
@@ -22,9 +22,9 @@ pub fn name(key_blob: &[u8]) -> Result<KeyName, String> {
     // know is hashed as it came, and shown by its full name. The name
     // shown is the one `ssh-keygen -l` shows.
     let (plain_blob, algorithm) = match key_type::find(&type_name) {
-        Some((key_type, certificate)) => (
-            plain_key(key_blob, key_type, certificate).map_err(|e| not_valid(&e))?,
-            shown_name(key_type, certificate),
+        Some((key_type, form)) => (
+            plain_key(key_blob, key_type, form).map_err(|e| not_valid(&e))?,
+            shown_name(key_type, form),
         ),
         None if type_name.ends_with(CERTIFICATE_SUFFIX) => {
             return Err(format!(
@@ -47,11 +47,10 @@ pub fn name(key_blob: &[u8]) -> Result<KeyName, String> {
 
 /// The name `ssh-keygen -l` shows for a key of `key_type`, or for its
 /// certificate.
-fn shown_name(key_type: &key_type::KeyType, certificate: bool) -> String {
-    if certificate {
-        format!("{}-CERT", key_type.short_name)
-    } else {
-        key_type.short_name.to_owned()
+fn shown_name(key_type: &key_type::KeyType, form: KeyForm) -> String {
+    match form {
+        KeyForm::Plain => key_type.short_name.to_owned(),
+        KeyForm::Certificate => format!("{}-CERT", key_type.short_name),
     }
 }
 
@@ -63,11 +62,11 @@ fn shown_name(key_type: &key_type::KeyType, certificate: bool) -> String {
 fn plain_key(
     key_blob: &[u8],
     key_type: &key_type::KeyType,
-    certificate: bool,
+    form: KeyForm,
 ) -> Result<Vec<u8>, ssh_encoding::Error> {
     let mut reader = key_blob;
     String::decode(&mut reader)?;
-    if certificate {
+    if form == KeyForm::Certificate {
         Vec::<u8>::decode(&mut reader)?;
     }
     let mut plain = Vec::new();
@@ -239,8 +238,8 @@ mod tests {
             ("ssh-mldsa44-ed25519", "MLDSA44-ED25519"),
             ("ssh-mldsa44-ed25519-cert", "MLDSA44-ED25519-CERT"),
         ] {
-            let (key_type, certificate) = key_type::find(type_name).unwrap();
-            assert_eq!(shown_name(key_type, certificate), short, "{type_name}");
+            let (key_type, form) = key_type::find(type_name).unwrap();
+            assert_eq!(shown_name(key_type, form), short, "{type_name}");
         }
         // A type sshure does not know is shown by its full name.
         let mut unknown = Vec::new();

@@ -1,29 +1,34 @@
 //! How a wrapper and the agent talk about a terminal: how a wrapper gets a
-//! socket for its terminal, what each request carries and what the
-//! wrapper says back, and the wording of each request that the prompt,
-//! the askpass window and the log all show ([`Action::question`],
-//! [`Action::subject`]).
+//! socket for its terminal, how each request and its answer travel, and
+//! what the wrapper says back. What a request carries, and the wording
+//! the prompt, the askpass window and the log all show
+//! (`Action::question`, `Action::subject`), is `request`.
 //!
 //! Protocol:
 //! 1. The wrapper connects to the agent's socket
 //!    ([`crate::socket_dir::SocketDir::agent`]) and
-//!    sends the agent extension message [`TERMINAL_EXTENSION`]. The agent
+//!    sends the agent extension message `TERMINAL_EXTENSION`. The agent
 //!    replies with the path of a socket of the wrapper's own, which the
 //!    wrapper gives its program as `SSH_AUTH_SOCK` ([`register_terminal`]).
 //! 2. The connection stays open as the wrapper's channel. For each request
-//!    from a client of that socket, the agent sends the wrapper one end of a
-//!    new socket pair over it ([`send_request_stream`]); either side closing
-//!    the channel ends the terminal's socket.
+//!    from a client of that socket that the wrapper started (a descendant
+//!    of the wrapper's process; others are asked through the askpass), the
+//!    agent sends the wrapper one end of a new socket pair over it
+//!    ([`send_request_stream`]). The wrapper closing the channel turns the
+//!    terminal's socket into a link to the agent's own; the agent ending
+//!    removes it.
 //! 3. On that pair, the agent writes one [`ConfirmRequest`] as JSON, shuts
-//!    down its writing half, and reads one line: `allow` or
-//!    `refuse <reason>`. The agent closing its end withdraws the request.
+//!    down its writing half (`send_request`, read by [`read_request`]),
+//!    and reads one line: `allow` or `refuse <reason>` ([`answer`], read
+//!    by `read_answer`). The agent closing its end withdraws the
+//!    request.
 
-use std::io::{IoSlice, IoSliceMut};
+use std::io::{IoSlice, IoSliceMut, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use rustix::net::{
@@ -32,271 +37,10 @@ use rustix::net::{
 };
 
 use crate::agent_protocol::{self, SSH_AGENT_EXTENSION_RESPONSE, SSH_AGENTC_EXTENSION, ssh_string};
-use serde::{Deserialize, Serialize};
 
-use crate::shown_text::sanitize;
-
-/// What the person is asked to confirm, as it travels from the agent to the
-/// wrapper. It is drawn only as a [`ShownRequest`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ConfirmRequest {
-    pub action: Action,
-    /// Command lines (argv) of the processes that asked, outermost first;
-    /// the last is the process that connected to the agent.
-    pub requested_by: Vec<Vec<String>>,
-    /// The host keys of the hosts an agent forwarded with `ssh -A` carried
-    /// the request from, in the order the connection was bound: the host
-    /// the local `ssh` forwards to first. Empty for a request made here.
-    pub forwarded_from: Vec<HostKey>,
-}
-
-/// A host's key, as the agent read it from the `session-bind@openssh.com`
-/// that `ssh` sends for a forwarded agent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "snake_case")]
-pub enum HostKey {
-    Known(KeyName),
-    /// A key sshure cannot read, and why.
-    Unreadable(String),
-}
-
-/// What the person is asked to allow: one agent message that uses or
-/// takes away keys.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "snake_case")]
-pub enum Action {
-    /// Sign with the key.
-    Sign(KeyIdentity),
-    /// Remove the key from the agent.
-    Remove(KeyIdentity),
-    /// Remove every key from the agent.
-    RemoveAll,
-    /// Remove the keys of a PKCS#11 provider (a smartcard reader).
-    RemoveSmartcard { provider: String },
-    /// Lock the agent with a password, until it is unlocked with it.
-    Lock,
-}
-
-impl Action {
-    /// The question a person is asked about it, in the prompt and in the
-    /// askpass window.
-    pub fn question(&self) -> &'static str {
-        match self {
-            Action::Sign(_) => SIGN_QUESTION,
-            Action::Remove(_) => REMOVE_QUESTION,
-            Action::RemoveAll => "Remove every SSH key from the agent?",
-            Action::RemoveSmartcard { .. } => "Remove this reader's SSH keys?",
-            Action::Lock => "Lock the SSH agent?",
-        }
-    }
-
-    /// The key or reader it is about; `None` for removing every key or
-    /// locking.
-    pub fn subject(&self) -> Option<Subject<'_>> {
-        match self {
-            Action::Sign(key) | Action::Remove(key) => Some(Subject::Key(key)),
-            Action::RemoveSmartcard { provider } => Some(Subject::Reader(provider)),
-            Action::RemoveAll | Action::Lock => None,
-        }
-    }
-}
-
-/// What an [`Action`] is about, as the prompt, the askpass window and the
-/// log name it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Subject<'a> {
-    Key(&'a KeyIdentity),
-    /// A smartcard reader: its PKCS#11 provider.
-    Reader(&'a str),
-}
-
-impl Subject<'_> {
-    pub fn label(self) -> &'static str {
-        match self {
-            Subject::Key(_) => KEY_LABEL,
-            Subject::Reader(_) => READER_LABEL,
-        }
-    }
-
-    /// On one line after its label, for the askpass window and the log.
-    pub fn one_line(self) -> String {
-        let parts = match self {
-            Subject::Key(key) => vec![
-                key.comment.as_str(),
-                key.name.algorithm.as_str(),
-                key.name.fingerprint.as_str(),
-            ],
-            Subject::Reader(provider) => vec![provider],
-        };
-        // The comment may be empty.
-        std::iter::once(self.label())
-            .chain(parts.into_iter().filter(|part| !part.is_empty()))
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-}
-
-/// The question [`Action::Sign`] asks.
-pub const SIGN_QUESTION: &str = "Allow use of SSH key?";
-/// The question [`Action::Remove`] asks.
-pub const REMOVE_QUESTION: &str = "Remove this SSH key from the agent?";
-
-/// What labels a key, in the prompt and in [`Action::subject`].
-pub const KEY_LABEL: &str = "Key";
-/// What labels a smartcard reader (a PKCS#11 provider), in the prompt and in
-/// [`Action::subject`].
-pub const READER_LABEL: &str = "Reader";
-/// What labels the processes that asked, in the prompt and the askpass
-/// message.
-pub const CHAIN_LABEL: &str = "Asked by";
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct KeyIdentity {
-    /// The comment stored with the key; may be empty.
-    pub comment: String,
-    pub name: KeyName,
-}
-
-/// A key's type and fingerprint, as `ssh-keygen -l` shows them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct KeyName {
-    /// As `ssh-keygen -l` prints it, e.g. `ED25519`.
-    pub algorithm: String,
-    /// As `ssh-keygen -l` prints it, e.g. `SHA256:…`.
-    pub fingerprint: String,
-}
-
-impl KeyName {
-    /// The name as a person is shown it ([`sanitize`]).
-    fn shown(self) -> Self {
-        KeyName {
-            algorithm: sanitize(&self.algorithm),
-            fingerprint: sanitize(&self.fingerprint),
-        }
-    }
-}
-
-impl ConfirmRequest {
-    /// The request with every string as a person is shown it
-    /// ([`sanitize`]). The agent calls this when it builds a request and the
-    /// wrapper when it reads one.
-    pub fn shown(self) -> ShownRequest {
-        // Taken apart field by field, so a new field cannot be missed.
-        let ConfirmRequest {
-            action,
-            requested_by,
-            forwarded_from,
-        } = self;
-        let shown_key = |key: KeyIdentity| {
-            let KeyIdentity { comment, name } = key;
-            KeyIdentity {
-                comment: sanitize(&comment),
-                name: name.shown(),
-            }
-        };
-        let action = match action {
-            Action::Sign(key) => Action::Sign(shown_key(key)),
-            Action::Remove(key) => Action::Remove(shown_key(key)),
-            Action::RemoveAll => Action::RemoveAll,
-            Action::RemoveSmartcard { provider } => Action::RemoveSmartcard {
-                provider: sanitize(&provider),
-            },
-            Action::Lock => Action::Lock,
-        };
-        ShownRequest(ConfirmRequest {
-            action,
-            requested_by: requested_by
-                .iter()
-                .map(|argv| argv.iter().map(|arg| sanitize(arg)).collect())
-                .collect(),
-            forwarded_from: forwarded_from
-                .into_iter()
-                .map(|key| match key {
-                    HostKey::Known(name) => HostKey::Known(name.shown()),
-                    HostKey::Unreadable(why) => HostKey::Unreadable(sanitize(&why)),
-                })
-                .collect(),
-        })
-    }
-}
-
-/// A request whose every string is shown text, so the prompt and the
-/// askpass window draw each field as it is. Only [`ConfirmRequest::shown`]
-/// makes one. It is sent as the request it holds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ShownRequest(ConfirmRequest);
-
-/// One line of "Asked by", as the prompt and the askpass window show it.
-#[derive(Debug, PartialEq, Eq)]
-pub enum ShownCaller {
-    /// A process's command line, quoted as a shell would take it.
-    CommandLine(String),
-    /// A stand-in where there is no command line to show.
-    Missing(&'static str),
-    /// A host a forwarded agent carried the request from, whose program
-    /// sshure cannot name.
-    Forwarded(String),
-}
-
-impl ShownCaller {
-    pub fn text(&self) -> &str {
-        match self {
-            ShownCaller::CommandLine(text) | ShownCaller::Forwarded(text) => text,
-            ShownCaller::Missing(text) => text,
-        }
-    }
-}
-
-impl ShownRequest {
-    /// Who asked, outermost first, as in `requested_by`: the local
-    /// processes, each one's command line, "(no command line)" for one
-    /// that has none (a zombie's), or "(no process named)" alone when none
-    /// is named; then, for a request a forwarded agent carried, the hosts
-    /// it passed through and last the one it came from.
-    pub fn callers(&self) -> Vec<ShownCaller> {
-        let host = |key: &HostKey| match key {
-            HostKey::Known(KeyName {
-                algorithm,
-                fingerprint,
-            }) => format!("the host with key {algorithm} {fingerprint}"),
-            HostKey::Unreadable(why) => format!("a host whose key sshure cannot read ({why})"),
-        };
-        let hosts = self.forwarded_from.len();
-        let remote = self.forwarded_from.iter().enumerate().map(|(i, key)| {
-            ShownCaller::Forwarded(if i + 1 == hosts {
-                format!("a program on {}", host(key))
-            } else {
-                format!("forwarded through {}", host(key))
-            })
-        });
-        let local: Vec<ShownCaller> = if self.requested_by.is_empty() {
-            vec![ShownCaller::Missing("(no process named)")]
-        } else {
-            self.requested_by
-                .iter()
-                .map(|argv| {
-                    if argv.is_empty() {
-                        ShownCaller::Missing("(no command line)")
-                    } else {
-                        ShownCaller::CommandLine(crate::shown_text::command_line(argv))
-                    }
-                })
-                .collect()
-        };
-        local.into_iter().chain(remote).collect()
-    }
-}
-
-impl std::ops::Deref for ShownRequest {
-    type Target = ConfirmRequest;
-
-    fn deref(&self) -> &ConfirmRequest {
-        &self.0
-    }
-}
+mod request;
+pub use request::{Action, ConfirmRequest, HostKey, KeyIdentity, KeyName, ShownRequest};
+pub(crate) use request::{CHAIN_LABEL, KEY_LABEL, READER_LABEL, ShownCaller, Subject};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -338,9 +82,9 @@ impl Verdict {
 /// which a wrapper asks for a socket for its terminal. Extensions of one
 /// implementation carry its domain (draft-ietf-sshm-ssh-agent-16, 3.8);
 /// sshure has none, so it uses the reserved `.invalid` (RFC 2606).
-pub const TERMINAL_EXTENSION: &str = "terminal@sshure.invalid";
+pub(crate) const TERMINAL_EXTENSION: &str = "terminal@sshure.invalid";
 
-/// A wrapper's [`TERMINAL_EXTENSION`] message: the extension's name and
+/// A wrapper's `TERMINAL_EXTENSION` message: the extension's name and
 /// nothing else.
 pub fn terminal_registration() -> Vec<u8> {
     [
@@ -350,7 +94,7 @@ pub fn terminal_registration() -> Vec<u8> {
     .concat()
 }
 
-/// The agent's reply to [`TERMINAL_EXTENSION`]: the extension's name, then
+/// The agent's reply to `TERMINAL_EXTENSION`: the extension's name, then
 /// the terminal's socket.
 pub fn terminal_registered(socket: &Path) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
@@ -362,7 +106,7 @@ pub fn terminal_registered(socket: &Path) -> Vec<u8> {
     .concat()
 }
 
-/// The terminal's socket in the agent's reply to [`TERMINAL_EXTENSION`],
+/// The terminal's socket in the agent's reply to `TERMINAL_EXTENSION`,
 /// or why there is none.
 fn registered_socket(reply: &[u8]) -> Result<PathBuf, String> {
     use ssh_encoding::Decode;
@@ -384,6 +128,9 @@ fn registered_socket(reply: &[u8]) -> Result<PathBuf, String> {
 /// How long registering with the agent may take (`register_terminal`).
 /// The agent replies right after binding a socket, so this bounds only an
 /// agent that is stopped or stuck; then the wrapper warns and goes on.
+/// The value is chosen, not measured: it only has to be far above a
+/// running agent's reply over a local socket, and short enough that a
+/// person opening a terminal is hardly kept waiting.
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Asks the agent at `agent` for a socket for a wrapper's terminal: the
@@ -417,7 +164,11 @@ pub fn register_terminal(agent: &Path) -> anyhow::Result<(UnixStream, PathBuf)> 
 }
 
 /// Sends `stream` over a wrapper's `channel`, as one byte with the stream
-/// as ancillary data (SCM_RIGHTS, unix(7)).
+/// as ancillary data (SCM_RIGHTS, unix(7)). It never waits: a wrapper
+/// that does not take its streams (stopped, say) fills the channel, and
+/// the send then fails (EAGAIN) rather than holding up the request, and
+/// every later one for the terminal behind it; the agent asks such a
+/// request through the askpass.
 pub fn send_request_stream(channel: &UnixStream, stream: &UnixStream) -> std::io::Result<()> {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = SendAncillaryBuffer::new(&mut space);
@@ -430,7 +181,7 @@ pub fn send_request_stream(channel: &UnixStream, stream: &UnixStream) -> std::io
         channel,
         &[IoSlice::new(&[0])],
         &mut control,
-        SendFlags::NOSIGNAL,
+        SendFlags::NOSIGNAL | SendFlags::DONTWAIT,
     )?;
     Ok(())
 }
@@ -483,6 +234,113 @@ pub fn receive_request_stream(channel: &UnixStream) -> std::io::Result<FromAgent
     })
 }
 
+/// How long a request may take to pass from the agent to the wrapper: the
+/// wrapper stops reading it after this, and the agent stops writing it.
+/// The agent writes it in one go right after sending the stream, so a
+/// running wrapper has it at once; the bound frees both threads when the
+/// other side stops, as a paused wrapper does once the socket buffer is
+/// full. The request's size has no bound of its own: only the agent
+/// sends requests, and it runs as this user. The value is chosen, not
+/// measured, as `REGISTRATION_TIMEOUT` is: far above a request's passing
+/// over a local socket, and short against a person waiting at a prompt.
+const REQUEST_TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Sends `request` on its stream, as the agent does: the JSON, then the end
+/// of the agent's writing half, which tells the wrapper it has all of it.
+/// Only a request made shown text is sent. Fails when the wrapper has not
+/// taken all of it within `REQUEST_TRANSFER_TIMEOUT`, after which
+/// the wrapper refuses the request anyway.
+pub(crate) fn send_request(stream: &mut UnixStream, request: &ShownRequest) -> std::io::Result<()> {
+    let body = serde_json::to_vec(request).expect("a ShownRequest always serializes");
+    let mut unsent = body.as_slice();
+    within_transfer_time(stream, UnixStream::set_write_timeout, |stream| match stream
+        .write(unsent)?
+    {
+        0 => Err(std::io::ErrorKind::WriteZero.into()),
+        n => {
+            unsent = &unsent[n..];
+            Ok(unsent.is_empty())
+        }
+    })?;
+    stream.shutdown(std::net::Shutdown::Write)
+}
+
+/// Runs `step` on `stream` until it says it is done, within
+/// [`REQUEST_TRANSFER_TIMEOUT`] in all, or fails with `TimedOut`. A socket's
+/// timeout (`set_timeout`) bounds one call, and a call that moved part of
+/// the data before timing out returns that part as success, so each step
+/// gets the time left as its timeout (measured: `write_all` with a fixed
+/// timeout took two timeouts for a body larger than the socket buffer).
+/// An interrupted step is run again.
+fn within_transfer_time(
+    stream: &mut UnixStream,
+    set_timeout: fn(&UnixStream, Option<Duration>) -> std::io::Result<()>,
+    mut step: impl FnMut(&mut UnixStream) -> std::io::Result<bool>,
+) -> std::io::Result<()> {
+    let deadline = Instant::now() + REQUEST_TRANSFER_TIMEOUT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        set_timeout(stream, Some(left))?;
+        match step(stream) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            // A socket timeout ends a call with EAGAIN (socket(7)).
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Reads the wrapper's answer, as the agent does: everything up to the end
+/// the wrapper sends after its one line. On failure, the reason the
+/// request is refused.
+pub(crate) fn read_answer(stream: &mut UnixStream) -> Result<Verdict, String> {
+    let mut reply = String::new();
+    stream
+        .read_to_string(&mut reply)
+        .map_err(|e| format!("reading the wrapper's answer: {e}"))?;
+    Verdict::decode(&reply)
+}
+
+/// Answers a request with `verdict` and shuts its stream down, so the
+/// agent, which reads to the end, sees the end even while another clone
+/// of the stream is open (the hangup watcher holds one). A client that
+/// gave up gets no answer; nothing is left to do then.
+pub fn answer(stream: &mut UnixStream, verdict: &Verdict) {
+    let _ = stream.write_all(verdict.encode().as_bytes());
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
+/// Reads one request, as the wrapper does; on failure, the reason to
+/// refuse it.
+pub fn read_request(stream: &mut UnixStream) -> Result<ShownRequest, String> {
+    let mut bytes = Vec::new();
+    // Any size reads the same bytes; it only sets how many reads a request
+    // takes.
+    let mut chunk = [0; 4096];
+    within_transfer_time(stream, UnixStream::set_read_timeout, |stream| {
+        let n = stream.read(&mut chunk)?;
+        bytes.extend_from_slice(&chunk[..n]);
+        Ok(n == 0)
+    })
+    .map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut => format!(
+            "the request was not finished within {} s",
+            REQUEST_TRANSFER_TIMEOUT.as_secs()
+        ),
+        _ => format!("reading the request: {e}"),
+    })?;
+    serde_json::from_slice(&bytes)
+        .map(ConfirmRequest::shown)
+        .map_err(|e| format!("the request is not valid: {e}"))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -506,58 +364,6 @@ pub(crate) mod tests {
             requested_by,
             forwarded_from: Vec::new(),
         }
-    }
-
-    #[test]
-    fn callers_without_a_command_line_get_a_stand_in() {
-        let callers = |requested_by: Vec<Vec<String>>| {
-            made_up_request("demo@laptop", requested_by)
-                .shown()
-                .callers()
-        };
-        assert_eq!(
-            callers(vec![]),
-            [ShownCaller::Missing("(no process named)")]
-        );
-        assert_eq!(
-            callers(vec![vec![], vec!["ssh".to_owned(), "demo host".to_owned()]]),
-            [
-                ShownCaller::Missing("(no command line)"),
-                ShownCaller::CommandLine("ssh 'demo host'".to_owned()),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_forwarded_request_names_the_hosts_after_the_local_processes() {
-        let mut request = made_up_request("demo@laptop", vec![vec!["ssh".to_owned()]]);
-        request.forwarded_from = vec![
-            HostKey::Known(KeyName {
-                algorithm: "ED25519".to_owned(),
-                fingerprint: "SHA256:made-up-near".to_owned(),
-            }),
-            HostKey::Unreadable("made-up\nreason".to_owned()),
-            HostKey::Known(KeyName {
-                algorithm: "ED25519".to_owned(),
-                fingerprint: "SHA256:made-up-far".to_owned(),
-            }),
-        ];
-        assert_eq!(
-            request.shown().callers(),
-            [
-                ShownCaller::CommandLine("ssh".to_owned()),
-                ShownCaller::Forwarded(
-                    "forwarded through the host with key ED25519 SHA256:made-up-near".to_owned()
-                ),
-                ShownCaller::Forwarded(
-                    "forwarded through a host whose key sshure cannot read (made-up?reason)"
-                        .to_owned()
-                ),
-                ShownCaller::Forwarded(
-                    "a program on the host with key ED25519 SHA256:made-up-far".to_owned()
-                ),
-            ]
-        );
     }
 
     #[test]
@@ -662,5 +468,51 @@ pub(crate) mod tests {
             receive_request_stream(&wrapper).unwrap(),
             FromAgent::Request(_)
         ));
+    }
+
+    #[test]
+    fn a_request_the_wrapper_does_not_read_stops_being_sent() {
+        // Larger than any socket buffer, so a wrapper that reads nothing
+        // leaves part of it unsent.
+        let long_script = "x".repeat(16 << 20);
+        let request =
+            made_up_request("demo@laptop", vec![vec!["bash".to_owned(), long_script]]).shown();
+        let (mut agent, _paused_wrapper) = UnixStream::pair().unwrap();
+        let started = Instant::now();
+        assert!(send_request(&mut agent, &request).is_err());
+        assert!(started.elapsed() < 2 * REQUEST_TRANSFER_TIMEOUT);
+    }
+
+    #[test]
+    fn a_request_is_read_as_shown_text() {
+        let sent = made_up_request(
+            "demo@laptop\x1b[2J",
+            vec![vec!["ssh".to_owned(), "\u{202E}example.org".to_owned()]],
+        );
+        let (mut agent, mut wrapper) = UnixStream::pair().unwrap();
+        // Written as it is, not through `send_request`, which sends only
+        // shown text: the wrapper makes whatever it reads shown text again.
+        agent
+            .write_all(&serde_json::to_vec(&sent).unwrap())
+            .unwrap();
+        agent.shutdown(std::net::Shutdown::Write).unwrap();
+        let read = read_request(&mut wrapper).unwrap();
+        let Action::Sign(key) = &read.action else {
+            panic!("{read:?}")
+        };
+        assert_eq!(key.comment, "demo@laptop?[2J");
+        assert_eq!(read.requested_by, [["ssh", "?example.org"]]);
+    }
+
+    #[test]
+    fn a_channel_nobody_reads_fails_a_send_instead_of_waiting() {
+        let (channel, _wrapper) = UnixStream::pair().unwrap();
+        let (stream, _) = UnixStream::pair().unwrap();
+        // A blocking send would wait here once the channel is full.
+        let refused = (0..1_000_000)
+            .map(|_| send_request_stream(&channel, &stream))
+            .find_map(Result::err)
+            .expect("the channel fills");
+        assert_eq!(refused.kind(), std::io::ErrorKind::WouldBlock);
     }
 }

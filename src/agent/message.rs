@@ -8,34 +8,19 @@ use ssh_encoding::{Decode, Reader};
 
 use super::key_type::{self, KeyField};
 use crate::agent_protocol::*;
-
-/// A message that uses keys or takes them away, as the person is asked
-/// about it. Unlocking (`SSH_AGENTC_UNLOCK`) and listing keys are not asked
-/// about: they give nothing away.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Asked {
-    /// `SSH2_AGENTC_SIGN_REQUEST`.
-    Sign { key_blob: Vec<u8> },
-    /// `SSH2_AGENTC_REMOVE_IDENTITY`.
-    Remove { key_blob: Vec<u8> },
-    /// `SSH2_AGENTC_REMOVE_ALL_IDENTITIES`, or the protocol 1
-    /// `SSH_AGENTC_REMOVE_ALL_RSA_IDENTITIES`, which OpenSSH 10.6p2
-    /// `ssh-agent.c` `process_message` also sends to
-    /// `process_remove_all_identities`.
-    RemoveAll,
-    /// `SSH_AGENTC_REMOVE_SMARTCARD_KEY`.
-    RemoveSmartcard { provider: String },
-    /// `SSH_AGENTC_LOCK`.
-    Lock,
-}
+use crate::terminal_protocol::Action;
 
 /// What the agent does with a message from a client.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Handling<'a> {
     /// Send this to the backend and pass its reply back.
     Forward(Cow<'a, [u8]>),
-    /// Ask a person first, and forward the message only if they allow it.
-    Confirm(Asked),
+    /// Ask a person first, and forward the message only if they allow it:
+    /// signing (`SSH2_AGENTC_SIGN_REQUEST`), removing a key, every key or
+    /// a reader's keys, or locking, with the key as its blob. Unlocking
+    /// (`SSH_AGENTC_UNLOCK`) and listing keys are not asked about: they
+    /// give nothing away.
+    Confirm(Action<Vec<u8>>),
     /// Answer `SSH_AGENT_FAILURE` without asking the backend.
     Refuse(String),
 }
@@ -52,22 +37,30 @@ pub fn handling(message: &[u8]) -> Handling<'_> {
         // the person is shown is read, the backend checks the rest.
         // string key_blob, string data, uint32 flags.
         SSH2_AGENTC_SIGN_REQUEST => {
-            return asked(contents, |key_blob| Asked::Sign { key_blob });
+            return asked(contents, Action::Sign);
         }
         // string key_blob (`ssh_remove_identity`).
         SSH2_AGENTC_REMOVE_IDENTITY => {
-            return asked(contents, |key_blob| Asked::Remove { key_blob });
+            return asked(contents, Action::Remove);
         }
-        SSH2_AGENTC_REMOVE_ALL_IDENTITIES | SSH_AGENTC_REMOVE_ALL_RSA_IDENTITIES => {
-            return Handling::Confirm(Asked::RemoveAll);
+        SSH2_AGENTC_REMOVE_ALL_IDENTITIES => return Handling::Confirm(Action::RemoveAll),
+        // The protocol 1 remove-all. OpenSSH 10.6p2 `ssh-agent.c`
+        // `process_message` removes every key on it as on the SSH2 one, and
+        // `ssh-add -D` sends it right after the SSH2 one, ignoring its
+        // reply (`ssh-add.c` `delete_all`). Refused unasked, so one
+        // `ssh-add -D` asks once and no key is removed on it.
+        SSH_AGENTC_REMOVE_ALL_RSA_IDENTITIES => {
+            return Handling::Refuse(
+                "the SSH protocol 1 request to remove every key is not served".to_owned(),
+            );
         }
         // string provider, string PIN (`ssh_update_card`).
         SSH_AGENTC_REMOVE_SMARTCARD_KEY => {
-            return asked(contents, |provider| Asked::RemoveSmartcard {
+            return asked(contents, |provider| Action::RemoveSmartcard {
                 provider: String::from_utf8_lossy(&provider).into_owned(),
             });
         }
-        SSH_AGENTC_LOCK => return Handling::Confirm(Asked::Lock),
+        SSH_AGENTC_LOCK => return Handling::Confirm(Action::Lock),
         // OpenSSH 10.6p2 `ssh-agent.c` reads constraints after the key in
         // plain adds too (`process_message` sends 17 and 25 to
         // `process_add_identity`, 20 and 26 to `process_add_smartcard_key`).
@@ -120,7 +113,7 @@ pub fn bound_for_forwarding(request: &[u8], reply: &[u8]) -> Option<Vec<u8>> {
 
 /// The message whose contents start with a string, as `asked` makes of
 /// that string, or a refusal if they do not.
-fn asked(contents: &[u8], asked: impl FnOnce(Vec<u8>) -> Asked) -> Handling<'static> {
+fn asked(contents: &[u8], asked: impl FnOnce(Vec<u8>) -> Action<Vec<u8>>) -> Handling<'static> {
     match Vec::<u8>::decode(&mut &contents[..]) {
         Ok(first) => Handling::Confirm(asked(first)),
         Err(e) => Handling::Refuse(format!("the message is not valid: {e}")),
@@ -499,9 +492,7 @@ mod tests {
         .concat();
         assert_eq!(
             handling(&message),
-            Handling::Confirm(Asked::Sign {
-                key_blob: b"key blob".to_vec()
-            })
+            Handling::Confirm(Action::Sign(b"key blob".to_vec()))
         );
         assert!(matches!(
             handling(&[SSH2_AGENTC_SIGN_REQUEST, 0, 0]),
@@ -514,16 +505,16 @@ mod tests {
         let remove = [&[SSH2_AGENTC_REMOVE_IDENTITY][..], &ssh_string("key blob")].concat();
         assert_eq!(
             handling(&remove),
-            Handling::Confirm(Asked::Remove {
-                key_blob: b"key blob".to_vec()
-            })
+            Handling::Confirm(Action::Remove(b"key blob".to_vec()))
         );
-        for remove_all in [
-            SSH2_AGENTC_REMOVE_ALL_IDENTITIES,
-            SSH_AGENTC_REMOVE_ALL_RSA_IDENTITIES,
-        ] {
-            assert_eq!(handling(&[remove_all]), Handling::Confirm(Asked::RemoveAll));
-        }
+        assert_eq!(
+            handling(&[SSH2_AGENTC_REMOVE_ALL_IDENTITIES]),
+            Handling::Confirm(Action::RemoveAll)
+        );
+        assert!(matches!(
+            handling(&[SSH_AGENTC_REMOVE_ALL_RSA_IDENTITIES]),
+            Handling::Refuse(_)
+        ));
         let smartcard = [
             &[SSH_AGENTC_REMOVE_SMARTCARD_KEY][..],
             &ssh_string("/usr/lib/made-up-pkcs11.so"),
@@ -532,12 +523,12 @@ mod tests {
         .concat();
         assert_eq!(
             handling(&smartcard),
-            Handling::Confirm(Asked::RemoveSmartcard {
+            Handling::Confirm(Action::RemoveSmartcard {
                 provider: "/usr/lib/made-up-pkcs11.so".to_owned()
             })
         );
         let lock = [&[SSH_AGENTC_LOCK][..], &ssh_string("made-up password")].concat();
-        assert_eq!(handling(&lock), Handling::Confirm(Asked::Lock));
+        assert_eq!(handling(&lock), Handling::Confirm(Action::Lock));
     }
 
     #[test]
