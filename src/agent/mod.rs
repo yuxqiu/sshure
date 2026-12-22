@@ -435,8 +435,8 @@ fn ask(
 ) -> Result<Awaited<Verdict>, String> {
     let ancestry =
         proc::ancestry(caller.pid).map_err(|e| format!("reading the caller's ancestry: {e}"))?;
-    // The request as `wrapper` (the asking terminal's, if any) shows it,
-    // built before a stream is opened, since the wrapper waits only
+    // The request with `wrapper` (the asking terminal's, if any) as the
+    // last process shown, built before a stream is opened, since the wrapper waits only
     // briefly for a request once it has the stream (`terminal_protocol`'s
     // REQUEST_TRANSFER_TIMEOUT), and reading command lines can take longer.
     let request_for = |wrapper: Option<u32>| -> Result<_, String> {
@@ -449,8 +449,7 @@ fn ask(
             action: action.clone(),
             requested_by,
             forwarded_from: caller.forwarded_from.to_vec(),
-        }
-        .shown())
+        })
     };
     let no_terminal = match caller.socket.asking_terminal(&ancestry) {
         Ok(terminal) => {
@@ -469,7 +468,12 @@ fn ask(
         }
         Err(no_terminal) => no_terminal,
     };
-    askpass::ask(askpass, &no_terminal, &request_for(None)?, caller.stream)
+    askpass::ask(
+        askpass,
+        &no_terminal,
+        &request_for(None)?.shown(),
+        caller.stream,
+    )
 }
 
 #[cfg(test)]

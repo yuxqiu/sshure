@@ -916,6 +916,17 @@ mod tests {
             ),
             // A comment of zero-width characters only.
             request("\u{200B}\u{200B}", &["git push"]),
+            // Grapheme clusters wider than any row: emoji joined by
+            // U+200D, a run of Hangul leading jamo, an emoji with a run of
+            // skin-tone modifiers.
+            request(
+                "k",
+                &[
+                    &format!("echo {}", vec!["\u{1F468}"; 60].join("\u{200D}")),
+                    &format!("echo {}", "\u{1100}".repeat(150)),
+                    &format!("echo \u{1F44D}{}", "\u{1F3FD}".repeat(80)),
+                ],
+            ),
         ] {
             // A refusal must mean a small screen, not a layout that failed.
             assert!(layout(&request, 40, 120).is_ok(), "{request:?}");
@@ -978,9 +989,9 @@ mod tests {
         };
         key.name.fingerprint = "SHA256:x\u{9b}y".to_owned();
         let shown = picture(&request.shown(), 24, 80);
-        assert!(shown.contains("a?[2Jb?c"), "{shown}");
-        assert!(shown.contains("SHA256:x?y"), "{shown}");
-        assert!(shown.contains("echo '??'"), "{shown}");
+        assert!(shown.contains(r"a\u{1b}[2Jb\u{202e}c"), "{shown}");
+        assert!(shown.contains(r"SHA256:x\u{9b}y"), "{shown}");
+        assert!(shown.contains(r"echo '\u{7}\u{2066}'"), "{shown}");
         assert!(!shown.chars().any(|c| c.is_control() && c != '\n'));
     }
 

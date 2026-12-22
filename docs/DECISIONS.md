@@ -934,7 +934,7 @@ Decided: 2026-12-20; last changed: 2026-12-21.
 **Evidence**
 - `tests/wrap.rs` sends broken and unfinished bodies and compares the
   reply bytes (the integration tests keep raw writes and reads, so the
-  wire format is what they test); `a_request_is_read_as_shown_text`.
+  wire format is what they test); `a_sent_request_is_read_as_shown_text_once`.
 
 **Rejected**
 - Line-based `name: value` text: it needs its own escaping for argv
@@ -1047,20 +1047,28 @@ Decided: 2026-12-20; last changed: 2026-12-22.
   path that skips sanitizing does not compile. It takes the request apart
   field by field and lists every `Action` variant, so a new field or
   action fails to compile until it is handled.
-  The agent calls it when it builds a request and the wrapper when it
-  reads one; the log line sanitizes its reason too (it holds errors and
-  the wrapper's reply).
-- `shown_text::sanitize` replaces with `?` every control character, the
-  line and paragraph separators U+2028 and U+2029 (General_Category Zl
-  and Zp, Unicode 18.0.0), and every Default_Ignorable_Code_Point
-  (Unicode 18.0.0 `DerivedCoreProperties.txt`, from nixpkgs'
-  unicode-character-database 18.0.0), which includes every Bidi_Control
+  The agent sends a request as it read it (`send_request` takes a
+  `ConfirmRequest`; `ShownRequest` is not serializable) and the wrapper
+  makes it shown text once, when it reads it; the agent makes its own
+  copy shown text for the askpass window. The log line sanitizes its
+  reason too (it holds errors and the wrapper's reply).
+- `shown_text::sanitize` writes as its escape every control character,
+  the line and paragraph separators U+2028 and U+2029 (General_Category
+  Zl and Zp, Unicode 18.0.0), and every Default_Ignorable_Code_Point
+  (`icu_properties` 2.4.0, ICU4X's data for Unicode 18.0.0; it matched
+  the ranges of `DerivedCoreProperties.txt` 18.0.0 at every code point
+  when it replaced them), which includes every Bidi_Control
   character (`PropList.txt`, U+061C among them), except the zero width
-  joiner and VARIATION SELECTOR-16 that emoji need.
-- Arguments are shown quoted as a shell would need them
-  (`shown_text::command_line`), preferring double quotes over `'\''`
-  when an argument holds a single quote and nothing that double quotes
-  expand, so `ssh host "git-receive-pack 'x'"` reads as typed.
+  joiner and VARIATION SELECTOR-16 that emoji need; and every backslash,
+  as `\\`. The escapes are the standard library's
+  `char::escape_default`: `\n`, `\t`, `\r`, else `\u{1b}` and the like.
+  One rule for every field: key comments, command lines, reasons.
+- Arguments are shown quoted the way they are typed
+  (`shown_text::command_line`): bare, in single quotes, or in double
+  quotes when an argument holds a single quote and nothing a shell
+  expands in double quotes, so `ssh host "git-receive-pack 'x'"` reads
+  as typed. Else in single quotes with each single quote written `\'`,
+  in the same escapes as `sanitize`.
 - The empty arguments a command line ends in are counted, not quoted
   (`zsh (4087 empty arguments)`, also `(1 empty argument)`); empty
   arguments before the last one stay `''`. The count is left unquoted,
@@ -1069,6 +1077,15 @@ Decided: 2026-12-20; last changed: 2026-12-22.
   `StartAndEnd`, marking the cut with "…" and giving nothing for a width
   of 0; the prompt's `fit` applies it to its columns, and the askpass
   message uses it too.
+- Cutting and wrapping never split a unit (`shown_text::units`): an
+  escape `sanitize` wrote, or an extended grapheme cluster (UAX #29, by
+  unicode-segmentation 1.14): a letter with its combining marks, a flag,
+  emoji joined into one. Units are measured one character at a time
+  (`char_columns`). The one exception: `wrap` splits a unit wider than
+  the row by character. A grapheme cluster has no length limit (emoji
+  joined by U+200D, UAX #29 rule GB11; a run of Hangul leading jamo), and
+  one that could not be split kept the prompt under the "enlarge the
+  window" notice at every screen size.
 - One width rule in the prompt: `prompt::text::char_columns` measures
   every character the prompt cuts, wraps or counts, one character at a
   time, the way the cuts work. The width of "…" is measured.
@@ -1080,6 +1097,14 @@ Decided: 2026-12-20; last changed: 2026-12-22.
   to the askpass window or the log, or send escapes to a terminal. A
   separator may start a new line in an askpass window (whether GTK does
   is `[unverified]`).
+- Shown text is made once per path: escaping is not idempotent (a
+  backslash doubles each time), and text the agent sent already escaped
+  showed in the prompt as `\\n` for a newline. Sending the raw request
+  costs nothing: the wrapper escapes everything it reads.
+- An escape shows which character was there (a commit message's `\n`),
+  where `?` hid it. A backslash is doubled so an escape is never
+  ambiguous: `\n` is a newline, `\\n` a backslash and an `n` (owner's
+  choice, 2026-12-22).
 - Invisible characters have no width in unicode-width 0.2, but a terminal
   that does not support one may draw it a column wide (`[unverified]` per
   terminal); a run of them could wrap a row over the rows below and
@@ -1089,6 +1114,10 @@ Decided: 2026-12-20; last changed: 2026-12-22.
   past the box and the frame's arithmetic underflow, a panic that ended
   the wrapped shell. Counting U+FE0F as zero let a row of such pairs push
   its end (a command line's host) off the screen.
+- Cut or wrapped one character at a time, a joined emoji was split
+  across rows, a cut kept half a flag, a combining mark with no width
+  was kept after the "…" with its letter cut, and an escape could break
+  inside (`\u{1` and `b}`).
 - A process that rewrites its command line in place leaves the rest of
   the old one as null bytes, and `/proc/<pid>/cmdline` separates
   arguments with null bytes (proc_pid_cmdline(5), man-pages 6.20), so
@@ -1105,14 +1134,24 @@ Decided: 2026-12-20; last changed: 2026-12-22.
   is shown in full, uncut, under a 20 000-character entry, and a padded
   one takes one row for its count; fails when spare rows go to the
   first entry, or when the caller gets fewer rows than it needs).
-- `controls_separators_and_direction_overrides_are_shown_as_question_marks`;
-  `invisible_characters_are_shown_as_question_marks_but_emoji_keep_theirs`;
+- `controls_separators_and_direction_overrides_are_shown_as_escapes`;
+  `invisible_characters_are_shown_as_escapes_but_emoji_keep_theirs`;
+  `a_backslash_is_shown_doubled_so_each_escape_means_one_thing`;
+  `escapes_and_grapheme_clusters_are_units`; `a_cut_never_splits_a_unit`;
+  `wrapping_never_splits_an_escape_or_a_grapheme_cluster` (the last two
+  fail with one character per unit);
   `no_field_of_a_shown_request_can_add_a_line_to_the_message`;
-  `a_request_is_read_as_shown_text`; `a_cut_text_stays_within_its_width`;
+  `a_sent_request_is_read_as_shown_text_once`;
+  `a_terminal_gets_each_argument_escaped_once` (agent to wrapper; fails
+  when the agent sends shown text); `a_cut_text_stays_within_its_width`;
   `a_long_text_keeps_its_start_and_its_end`;
   `arguments_are_quoted_the_readable_way`.
 
 **Rejected**
+- `?` for every character not shown as itself: safe, but a commit
+  message's newline and an escape sequence read alike.
+- `$'…'` quoting (bash, zsh) for arguments only: one shell's syntax,
+  and other fields would keep `?`.
 - Dropping the empty arguments a command line ends in, as zellij does
   (Lig `src/mirror.rs` says so): what a process shows would change
   without a sign.
@@ -3093,9 +3132,12 @@ Decided: 2026-12-20; last changed: 2026-12-22.
   the shell `shell-init` starts again, so `bash -l ''` is left alone
   rather than wrapped as `bash -l`. Test:
   `arguments_are_split_at_null_bytes_and_empty_ones_kept`.
-- `terminal_protocol::send_request` takes a `ShownRequest`, so only shown
-  text is sent; the wrapper still makes what it reads shown text
-  (`a_request_is_read_as_shown_text` writes a raw request to check it).
+- `terminal_protocol::send_request` takes a `ConfirmRequest` and
+  `ShownRequest` is not serializable, so the request is sent as the agent
+  read it and the wrapper makes it shown text once
+  (`a_sent_request_is_read_as_shown_text_once`). `ShownRequest` derefs to
+  `ConfirmRequest`, so the types alone do not stop the agent sending a
+  shown request: `a_terminal_gets_each_argument_escaped_once` does.
 - The variables `sshure wrap` gives its program, wrapped or not, are one
   pure function, `wrap::program_env` (`SSH_AUTH_SOCK`, set or removed,
   and always `SSHURE_WRAPPER_PID`, which `shell-init` reads), applied to

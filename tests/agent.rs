@@ -507,6 +507,34 @@ fn a_client_connecting_as_its_terminal_closes_leads_to_the_askpass() {
     assert!(message.starts_with("Allow use of SSH key?"), "{message}");
 }
 
+/// The agent sends a request as it read it, and the wrapper makes it shown
+/// text once: a newline in an argument reads `\n`, a backslash `\\`.
+#[test]
+fn a_terminal_gets_each_argument_escaped_once() {
+    let agents = Agents::start(&[], &[]);
+    agents.add_key_to_backend();
+    // A made-up wrapper: this test process. It allows the request and
+    // passes on who asked, as the wrapper reads it.
+    let (channel, terminal_socket) =
+        terminal_protocol::register_terminal(&agents.agent_socket()).unwrap();
+    let (requests, received) = mpsc::channel();
+    thread::spawn(move || {
+        if let Ok(terminal_protocol::FromAgent::Request(mut stream)) =
+            terminal_protocol::receive_request_stream(&channel)
+        {
+            let request = terminal_protocol::read_request(&mut stream).unwrap();
+            terminal_protocol::answer(&mut stream, &terminal_protocol::Verdict::Allow);
+            let _ = requests.send(request.requested_by.clone());
+        }
+    });
+
+    let file = "line one\nline \\two.txt";
+    let mut signer = agents.sign_through(file, &terminal_socket).spawn().unwrap();
+    assert!(wait_with_deadline(&mut signer, "the signer").success());
+    let asked_by = received.recv_timeout(DEADLINE).unwrap();
+    assert_eq!(asked_by[0].last().unwrap(), r"line one\nline \\two.txt");
+}
+
 #[test]
 fn a_terminal_asks_only_the_callers_its_wrapper_started() {
     use std::os::unix::process::CommandExt;

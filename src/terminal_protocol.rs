@@ -244,11 +244,16 @@ const REQUEST_TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Sends `request` on its stream, as the agent does: the JSON, then the end
 /// of the agent's writing half, which tells the wrapper it has all of it.
-/// Only a request made shown text is sent. Fails when the wrapper has not
-/// taken all of it within `REQUEST_TRANSFER_TIMEOUT`, after which
-/// the wrapper refuses the request anyway.
-pub(crate) fn send_request(stream: &mut UnixStream, request: &ShownRequest) -> std::io::Result<()> {
-    let body = serde_json::to_vec(request).expect("a ShownRequest always serializes");
+/// It is sent as the agent read it: the wrapper makes it shown text once,
+/// when it reads it ([`read_request`]), since making shown text twice
+/// would escape the escapes. Fails when the wrapper has not taken all of
+/// it within `REQUEST_TRANSFER_TIMEOUT`, after which the wrapper refuses
+/// the request anyway.
+pub(crate) fn send_request(
+    stream: &mut UnixStream,
+    request: &ConfirmRequest,
+) -> std::io::Result<()> {
+    let body = serde_json::to_vec(request).expect("a ConfirmRequest always serializes");
     let mut unsent = body.as_slice();
     within_transfer_time(stream, UnixStream::set_write_timeout, |stream| match stream
         .write(unsent)?
@@ -472,8 +477,7 @@ pub(crate) mod tests {
         // Larger than any socket buffer, so a wrapper that reads nothing
         // leaves part of it unsent.
         let long_script = "x".repeat(16 << 20);
-        let request =
-            made_up_request("demo@laptop", vec![vec!["bash".to_owned(), long_script]]).shown();
+        let request = made_up_request("demo@laptop", vec![vec!["bash".to_owned(), long_script]]);
         let (mut agent, _paused_wrapper) = UnixStream::pair().unwrap();
         let started = Instant::now();
         assert!(send_request(&mut agent, &request).is_err());
@@ -481,24 +485,26 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_request_is_read_as_shown_text() {
+    fn a_sent_request_is_read_as_shown_text_once() {
         let sent = made_up_request(
-            "demo@laptop\x1b[2J",
-            vec![vec!["ssh".to_owned(), "\u{202E}example.org".to_owned()]],
+            "demo@laptop\x1b[2J line\nC:\\keys",
+            vec![vec![
+                "ssh".to_owned(),
+                "\u{202E}example.org".to_owned(),
+                "line one\nline \\two".to_owned(),
+            ]],
         );
         let (mut agent, mut wrapper) = UnixStream::pair().unwrap();
-        // Written as it is, not through `send_request`, which sends only
-        // shown text: the wrapper makes whatever it reads shown text again.
-        agent
-            .write_all(&serde_json::to_vec(&sent).unwrap())
-            .unwrap();
-        agent.shutdown(std::net::Shutdown::Write).unwrap();
+        send_request(&mut agent, &sent).unwrap();
         let read = read_request(&mut wrapper).unwrap();
         let Action::Sign(key) = &read.action else {
             panic!("{read:?}")
         };
-        assert_eq!(key.comment, "demo@laptop?[2J");
-        assert_eq!(read.requested_by, [["ssh", "?example.org"]]);
+        assert_eq!(key.comment, r"demo@laptop\u{1b}[2J line\nC:\\keys");
+        assert_eq!(
+            read.requested_by,
+            [["ssh", r"\u{202e}example.org", r"line one\nline \\two"]]
+        );
     }
 
     #[test]

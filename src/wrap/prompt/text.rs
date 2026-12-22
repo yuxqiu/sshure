@@ -2,7 +2,7 @@
 
 use unicode_width::UnicodeWidthChar;
 
-use crate::shown_text::{Kept, VARIATION_SELECTOR_16, ZERO_WIDTH_JOINER, cut};
+use crate::shown_text::{Kept, VARIATION_SELECTOR_16, ZERO_WIDTH_JOINER, cut, units};
 
 /// The columns `c` takes; a character with no width (a control) takes
 /// none. Every measure of prompt text goes through here.
@@ -41,21 +41,34 @@ pub(super) fn fit(text: &str, width: usize, kept: Kept) -> String {
 }
 
 /// Splits `text` into rows of at most `width` columns, breaking after a
-/// space when the row has one and anywhere otherwise. Spaces at a break stay
-/// at the end of the row (and are not drawn), so the rows joined give back
-/// `text`.
+/// space when the row has one and anywhere otherwise, but not inside a
+/// unit ([`units`]: an escape or a grapheme cluster) unless the unit alone
+/// is wider than a row: a grapheme cluster has no length limit (emoji
+/// joined by U+200D, Unicode Standard Annex #29 rule GB11), and one that
+/// could not be split would keep the prompt from ever fitting. Spaces at a
+/// break stay at the end of the row (and are not drawn), so the rows joined
+/// give back `text`.
 pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut rows = Vec::new();
-    let mut row = String::new();
+    let mut row: Vec<&str> = Vec::new();
     let mut row_width = 0;
     // The row ends in spaces past the width, which only a break may follow:
-    // anything after them, even a character of no width, would keep them
-    // from being trimmed.
+    // anything after them, even a unit of no width, would keep them from
+    // being trimmed.
     let mut spilled = false;
-    for c in text.chars() {
-        let w = char_columns(c);
-        if c == ' ' && row_width + w > width {
-            row.push(c);
+    let pieces = units(text).into_iter().flat_map(|unit| {
+        if columns(unit) <= width {
+            vec![unit]
+        } else {
+            unit.char_indices()
+                .map(|(at, c)| &unit[at..at + c.len_utf8()])
+                .collect()
+        }
+    });
+    for unit in pieces {
+        let w = columns(unit);
+        if unit == " " && row_width + w > width {
+            row.push(unit);
             spilled = true;
             continue;
         }
@@ -64,23 +77,24 @@ pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
             // Break after the row's last space: right here if the row ends
             // in spaces (which may run past the width), else before its
             // last word, which is carried to the next row.
-            let carried = match row.rfind(' ') {
+            let carried = match row.iter().rposition(|u| *u == " ") {
                 Some(i) if i > 0 && i + 1 < row.len() => row.split_off(i + 1),
-                _ => String::new(),
+                _ => Vec::new(),
             };
-            rows.push(std::mem::replace(&mut row, carried));
-            row_width = columns(&row);
+            rows.push(std::mem::replace(&mut row, carried).concat());
+            row_width = row.iter().map(|u| columns(u)).sum();
         }
-        row.push(c);
+        row.push(unit);
         row_width += w;
     }
-    rows.push(row);
+    rows.push(row.concat());
     rows
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shown_text::tests::FAMILY;
 
     #[test]
     fn a_cut_text_stays_within_its_width() {
@@ -115,5 +129,45 @@ mod tests {
                 "{rows:?}"
             );
         }
+    }
+
+    #[test]
+    fn wrapping_never_splits_an_escape_or_a_grapheme_cluster() {
+        let whole = [r"\n", r"\u{1b}", FAMILY, "\u{1F1EF}\u{1F1F5}", "e\u{301}"];
+        let text = format!(
+            "{} {FAMILY} \u{1F1EF}\u{1F1F5} e\u{301}",
+            crate::shown_text::sanitize("git commit -m line one\nline two\x1b[2J")
+        );
+        // The byte ranges strictly inside each piece that must stay whole.
+        let inside: Vec<std::ops::Range<usize>> = whole
+            .iter()
+            .map(|piece| {
+                let at = text.find(piece).unwrap();
+                at + 1..at + piece.len()
+            })
+            .collect();
+        // Every row is at least as wide as the widest piece: one wider than
+        // the row is split (`a_unit_wider_than_a_row_is_split_so_every_row_fits`).
+        let widest = whole.iter().map(|piece| columns(piece)).max().unwrap();
+        for width in widest..=columns(&text) {
+            let rows = wrap(&text, width);
+            assert_eq!(rows.concat(), text);
+            let mut end = 0;
+            for row in &rows {
+                end += row.len();
+                assert!(
+                    !inside.iter().any(|r| r.contains(&end)),
+                    "{width}: {rows:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_unit_wider_than_a_row_is_split_so_every_row_fits() {
+        let joined = vec!["\u{1F468}"; 60].join("\u{200D}");
+        let rows = wrap(&joined, 20);
+        assert_eq!(rows.concat(), joined);
+        assert!(rows.iter().all(|r| columns(r) <= 20), "{rows:?}");
     }
 }

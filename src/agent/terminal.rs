@@ -8,7 +8,7 @@ use super::listening::{ListeningSocket, Until, serve_clients};
 use super::{Agent, ClientSocket};
 use crate::agent_protocol;
 use crate::poll::{self, Awaited};
-use crate::terminal_protocol::{self, ShownRequest, Verdict};
+use crate::terminal_protocol::{self, ConfirmRequest, Verdict};
 
 /// A wrapper whose terminal has a socket.
 pub struct Terminal {
@@ -81,13 +81,14 @@ impl Terminal {
 pub struct RequestStream(UnixStream);
 
 impl RequestStream {
-    /// Sends `request` to the wrapper and waits, with no time limit, for
+    /// Sends `request`, as the agent read it, to the wrapper, which makes it
+    /// shown text when it reads it, and waits, with no time limit, for
     /// its verdict or for `caller` to hang up. Returning drops the stream,
     /// which takes a prompt still up down. An error is the reason the
     /// request is refused unanswered.
     pub fn ask(
         self,
-        request: &ShownRequest,
+        request: &ConfirmRequest,
         caller: &UnixStream,
     ) -> Result<Awaited<Verdict>, String> {
         let mut stream = self.0;

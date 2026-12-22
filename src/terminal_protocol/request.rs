@@ -173,8 +173,8 @@ impl KeyName {
 
 impl ConfirmRequest {
     /// The request with every string as a person is shown it
-    /// (`shown_text::sanitize`). The agent calls this when it builds a request and the
-    /// wrapper when it reads one.
+    /// (`shown_text::sanitize`). The wrapper calls this when it reads a
+    /// request, and the agent for the askpass window.
     pub(crate) fn shown(self) -> ShownRequest {
         // Taken apart field by field, so a new field cannot be missed.
         let ConfirmRequest {
@@ -219,8 +219,9 @@ impl ConfirmRequest {
 
 /// A request whose every string is shown text, so the prompt and the
 /// askpass window draw each field as it is. Only `ConfirmRequest::shown`
-/// makes one. It is sent as the request it holds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// makes one, and it is never sent: shown text made shown text again would
+/// have its escapes escaped (`terminal_protocol::send_request`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShownRequest(ConfirmRequest);
 
 /// One line of "Asked by", as the prompt and the askpass window show it.
@@ -339,7 +340,7 @@ mod tests {
                     "forwarded through the host with key ED25519 SHA256:made-up-near".to_owned()
                 ),
                 ShownCaller::Forwarded(
-                    "forwarded through a host whose key sshure cannot read (made-up?reason)"
+                    "forwarded through a host whose key sshure cannot read (made-up\\nreason)"
                         .to_owned()
                 ),
                 ShownCaller::Forwarded(
