@@ -33,16 +33,17 @@ command line. Integration tests use the library for what agent and wrapper
 share rather than restating it: `agent_protocol` (the SSH agent wire
 format and message numbers), `socket_dir` (where the sockets are),
 `terminal_protocol` (registering a terminal, and the request and answer)
-and `wrapped_terminal` (the variables that mark a wrapped terminal or opt a shell out). The subcommands share `shell_syntax` (quoting
-for sh and fish) the same way.
+and `wrapped_terminal` (the variables that name a program's wrapper or
+opt a shell out). The subcommands share `shell_syntax` (quoting for sh
+and fish) the same way.
 
 ## Build and test
 
 Use the flake's dev shell. It provides rustup, which installs the Rust
 version pinned in `rust-toolchain.toml` (with clippy, rustfmt and
 rust-analyzer), plus Zig, the `cc` linker and the tools the integration
-tests run (`less`, `sh`, `bash`, `zsh`, `fish`, and OpenSSH's `ssh-agent`,
-`ssh-add` and `ssh-keygen`):
+tests run (`less`, `sh`, `bash`, `zsh`, `fish`, util-linux's `script`, and
+OpenSSH's `ssh-agent`, `ssh-add` and `ssh-keygen`):
 
 ```
 nix develop -c cargo test

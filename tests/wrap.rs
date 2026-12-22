@@ -10,7 +10,7 @@ use std::thread;
 mod common;
 use common::{Screen, StandInAgent, Wrapped, demo_request, runtime_dir, wait_for};
 use sshure::terminal_protocol::Verdict;
-use sshure::wrapped_terminal::WRAPPED_TTY_VARIABLE;
+use sshure::wrapped_terminal::WRAPPER_PID_VARIABLE;
 
 /// A wrapper under test, and the stand-in agent it registered with.
 struct WrapTest {
@@ -172,10 +172,10 @@ fn the_program_gets_the_terminals_socket_and_not_the_inherited_one() {
             // the same rule) keeps the terminal's socket and points any
             // other socket at the agent's own.
             &format!(
-                "export SSH_AUTH_SOCK=\"$({sshure} session-socket)\"; echo \"socket=$SSH_AUTH_SOCK\"; [ \"${tty}\" = \"$(tty)\" ] && echo same-tty; \
+                "export SSH_AUTH_SOCK=\"$({sshure} session-socket)\"; echo \"socket=$SSH_AUTH_SOCK\"; [ \"${wrapper}\" = \"$PPID\" ] && echo started-by-wrapper; \
                  SSH_AUTH_SOCK=/elsewhere; export SSH_AUTH_SOCK=\"$({sshure} session-socket)\"; echo \"other=$SSH_AUTH_SOCK\"",
                 sshure = env!("CARGO_BIN_EXE_sshure"),
-                tty = WRAPPED_TTY_VARIABLE,
+                wrapper = WRAPPER_PID_VARIABLE,
             ),
         ],
         &[("SSH_AUTH_SOCK", gone.into())],
@@ -184,7 +184,7 @@ fn the_program_gets_the_terminals_socket_and_not_the_inherited_one() {
     let shown = wrapped.contents();
     assert!(
         shown.contains(&format!("socket={}", agent.terminal_socket.display()))
-            && shown.contains("same-tty")
+            && shown.contains("started-by-wrapper")
             && shown.contains(&format!(
                 "other={}",
                 sshure::socket_dir::SocketDir::in_runtime_dir(&runtime_dir)
@@ -529,12 +529,13 @@ fn a_wrapper_that_cannot_wrap_its_terminal_warns_and_runs_the_program() {
     let dir = tempfile::tempdir().unwrap();
     let runtime_dir = runtime_dir(dir.path());
     // A wrapper inside the wrapper, its standard output sent to a file:
-    // the program runs unwrapped, with the agent's own socket, and the
-    // terminal named so `sshure shell-init` does not try again.
+    // the program runs unwrapped, with the agent's own socket, and named
+    // as the wrapper, whose place it took, so `sshure shell-init` does
+    // not try again.
     let script = format!(
-        "{sshure} wrap -- sh -c 'echo \"sock=$SSH_AUTH_SOCK tty=${tty} same=$([ \"${tty}\" = \"$(tty)\" ] && echo yes)\"; exit 3' > out.txt; echo \"inner exit $?\"; cat out.txt",
+        "{sshure} wrap -- sh -c 'echo \"sock=$SSH_AUTH_SOCK same=$([ \"${wrapper}\" = \"$$\" ] && echo yes)\"; exit 3' > out.txt; echo \"inner exit $?\"; cat out.txt",
         sshure = env!("CARGO_BIN_EXE_sshure"),
-        tty = WRAPPED_TTY_VARIABLE,
+        wrapper = WRAPPER_PID_VARIABLE,
     );
     let wrapped = Wrapped::start(dir.path(), &runtime_dir, &["sh", "-c", &script], &[]);
     wrapped.wait_for_screen("the inner program's line to be shown", |screen| {

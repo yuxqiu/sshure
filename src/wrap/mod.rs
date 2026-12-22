@@ -36,7 +36,7 @@ use rustix::termios;
 use crate::session_socket::SessionEnv;
 use crate::socket_dir::{NoSocketDir, SocketDir};
 use crate::terminal_protocol::{self, ShownRequest, Verdict};
-use crate::wrapped_terminal::{WRAPPED_TTY_VARIABLE, WRAPPER_PID_VARIABLE, terminal_device};
+use crate::wrapped_terminal::{WRAPPER_PID_VARIABLE, terminal_device};
 use channel::receive_requests;
 use program_agent::{ProgramAgent, agent_for_program};
 use replies::{Prompts, TerminalKind};
@@ -61,19 +61,16 @@ enum Event {
 
 /// The variables the program gets, set or (`None`) removed, wrapped or not:
 /// `SSH_AUTH_SOCK` set to `auth_sock`, or removed when there is no agent;
-/// and, with a terminal (`tty`), the two that mark it wrapped while this
-/// wrapper (`wrapper_pid`) runs.
+/// and the wrapper's process (`wrapper_pid`), which marks the program and
+/// its descendants as started by it.
 fn program_env(
     auth_sock: Option<&OsStr>,
-    tty: Option<&OsStr>,
     wrapper_pid: u32,
-) -> Vec<(&'static str, Option<OsString>)> {
-    let mut env = vec![("SSH_AUTH_SOCK", auth_sock.map(OsStr::to_owned))];
-    if let Some(tty) = tty {
-        env.push((WRAPPED_TTY_VARIABLE, Some(tty.to_owned())));
-        env.push((WRAPPER_PID_VARIABLE, Some(wrapper_pid.to_string().into())));
-    }
-    env
+) -> [(&'static str, Option<OsString>); 2] {
+    [
+        ("SSH_AUTH_SOCK", auth_sock.map(OsStr::to_owned)),
+        (WRAPPER_PID_VARIABLE, Some(wrapper_pid.to_string().into())),
+    ]
 }
 
 /// The exit code when the program cannot be started, as a shell gives a
@@ -106,16 +103,15 @@ pub fn run(command: Vec<OsString>) -> anyhow::Result<ExitCode> {
 /// wrapped terminal's socket already set is kept, else a forwarded agent,
 /// else the agent's own socket and the askpass window; with neither a usable runtime directory nor a forwarded agent,
 /// `SSH_AUTH_SOCK` is removed, so they fail rather than reach an agent
-/// that does not ask. `WRAPPED_TTY_VARIABLE`
-/// and `WRAPPER_PID_VARIABLE` name the terminal and the program, so
-/// `sshure shell-init` does not try again while it runs. Returns only if the program
+/// that does not ask. `WRAPPER_PID_VARIABLE` names the program, which
+/// takes the wrapper's place, so `sshure shell-init` does not try again
+/// in it or its descendants. Returns only if the program
 /// cannot be run.
 fn run_unwrapped(
     command: Vec<OsString>,
     why: anyhow::Error,
     socket_dir: Result<&SocketDir, &NoSocketDir>,
 ) -> anyhow::Error {
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::CommandExt;
     let mut program = std::process::Command::new(&command[0]);
     program.args(&command[1..]);
@@ -124,12 +120,10 @@ fn run_unwrapped(
         Ok(session_socket) => session_socket.to_string(),
         Err(no_agent) => no_agent.to_string(),
     };
-    let tty = termios::ttyname(std::io::stdin(), Vec::new()).ok();
-    // The program takes this process's place (`exec`), so it is the one
-    // that runs while the terminal counts as tried.
+    // The program takes this process's place (`exec`), so it is the
+    // wrapper `shell-init` finds among a shell's parents.
     for (name, value) in program_env(
         session_socket.as_ref().ok().map(|u| u.socket().as_os_str()),
-        tty.as_ref().map(|tty| OsStr::from_bytes(tty.as_bytes())),
         std::process::id(),
     ) {
         match value {
@@ -252,10 +246,6 @@ fn wrap_terminal<'fd>(
     // portable-pty starts the program in $HOME unless told otherwise
     // (portable-pty 0.9.0 `src/cmdbuilder.rs`, `as_command`).
     builder.cwd(std::env::current_dir().context("reading the current directory")?);
-    let tty = pty
-        .master
-        .tty_name()
-        .context("the pty has no name to give the program")?;
     // Raw input before registering, which can wait for the agent, so no key
     // typed meanwhile is echoed past the screen model or acts as a signal
     // on the wrapper; the guard restores the terminal on every way out.
@@ -275,11 +265,7 @@ fn wrap_terminal<'fd>(
         ProgramAgent::Terminal { channel, socket } => (Some(channel), socket),
         ProgramAgent::SessionSocket(session_socket) => (None, session_socket.socket().to_owned()),
     };
-    for (name, value) in program_env(
-        Some(auth_sock.as_os_str()),
-        Some(tty.as_os_str()),
-        std::process::id(),
-    ) {
+    for (name, value) in program_env(Some(auth_sock.as_os_str()), std::process::id()) {
         match value {
             Some(value) => builder.env(name, value),
             None => builder.env_remove(name),
@@ -601,23 +587,20 @@ mod tests {
     use std::num::NonZeroU16;
 
     #[test]
-    fn the_program_gets_the_agent_and_with_a_terminal_the_wrapped_marks() {
+    fn the_program_gets_the_agent_and_the_wrappers_process() {
         let some = |s: &str| Some(OsString::from(s));
         assert_eq!(
-            program_env(
-                Some(OsStr::new("/made-up/agent.sock")),
-                Some(OsStr::new("/dev/pts/7")),
-                42
-            ),
+            program_env(Some(OsStr::new("/made-up/agent.sock")), 42),
             [
                 ("SSH_AUTH_SOCK", some("/made-up/agent.sock")),
-                (WRAPPED_TTY_VARIABLE, some("/dev/pts/7")),
                 (WRAPPER_PID_VARIABLE, some("42")),
             ]
         );
-        // No agent and no terminal: the variable is removed, and nothing
-        // marks a terminal as wrapped.
-        assert_eq!(program_env(None, None, 42), [("SSH_AUTH_SOCK", None)]);
+        // No agent: the variable is removed.
+        assert_eq!(
+            program_env(None, 42),
+            [("SSH_AUTH_SOCK", None), (WRAPPER_PID_VARIABLE, some("42"))]
+        );
     }
 
     const ENDING: Phase = Phase::Ending {

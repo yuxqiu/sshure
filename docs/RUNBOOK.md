@@ -121,7 +121,7 @@ SSHURE_CHECK_CLAUDE="$(command -v claude) --strict-mcp-config" \
 Claude Code gets only `PATH`, `TERM`, `HOME` (for its login),
 `XDG_RUNTIME_DIR` (a test directory), and from the wrapper
 `SSH_AUTH_SOCK` (the socket it got from the test's sshure for its
-terminal), `SSHURE_WRAPPED_TTY` and `SSHURE_WRAPPER_PID`, so the calling
+terminal) and `SSHURE_WRAPPER_PID`, so the calling
 session's `CLAUDE*` variables do not reach it.
 
 ## Mutation checks

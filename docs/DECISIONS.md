@@ -660,14 +660,16 @@ Decided: 2026-12-21; last changed: 2026-12-21.
 
 ## Which callers a terminal asks, and a closed terminal's socket
 
-Decided: 2026-12-20; last changed: 2026-12-21.
+Decided: 2026-12-20; last changed: 2026-12-22.
 
 **What**
 - A request on the agent's own socket is asked in the askpass window.
 - A request on a terminal's socket is asked in that terminal only when
-  the caller descends from its wrapper: `caller::started_by(ancestry,
-  wrapper)`, the wrapper's pid in the caller's ancestry, the caller
-  included (a wrapper acting as its own client). Otherwise it is asked in
+  the caller descends from its wrapper: `Ancestry::started_by(wrapper)`
+  is `StartedBy::Wrapper`, the wrapper's pid in the caller's ancestry,
+  the caller included (a wrapper acting as its own client). A walk that
+  left parents out without finding it (`StartedBy::CannotTell`) counts
+  as not started by it (`asking_terminal`). Otherwise it is asked in
   the askpass window, or refused where none can be shown. The rule only
   ever moves a request to the askpass window, never to another terminal.
   It is one pure method, `ClientSocket::asking_terminal(ancestry)`, which
@@ -716,7 +718,7 @@ Decided: 2026-12-20; last changed: 2026-12-21.
   its command line is read is shown "(no command line)"
   (`caller::command_line`). Gone means `ENOENT`, or `ESRCH` for one
   reaped after its file was opened (Linux 6.18 `fs/proc/base.c`
-  `proc_single_show`, `proc_pid_cmdline_read`; `caller::is_gone`). The
+  `proc_single_show`, `proc_pid_cmdline_read`; `proc::is_gone`). The
   stat file is read as bytes and parsed after the last `)`: the process
   name in it is written unescaped (`fs/proc/array.c` `do_task_stat`), so
   it need not be UTF-8 (test
@@ -806,13 +808,14 @@ Decided: 2026-12-20; last changed: 2026-12-21.
 - The ancestry walk has no step limit; a loop would need pids reused in a
   cycle within microseconds.
 - A terminal window started from a wrapped terminal (`xterm &` in
-  terminal A) whose shell is not wrapped (`shellHook` off, or
-  `SSHURE_NO_WRAP`) keeps A's socket (the one socket rule), and its
-  callers have A's wrapper among their ancestors, so A asks about them,
-  though A may be out of sight: the request waits for a person there,
-  never passes. With the shell wrapped, the new window asks about its own
-  programs. Narrowing this needs a test of which terminal a caller sits
-  in, which is the controlling-tty rule rejected above.
+  terminal A) keeps A's socket (the one socket rule), and its callers
+  have A's wrapper among their ancestors, so A asks about them, though A
+  may be out of sight: the request waits for a person there, never
+  passes. Its shell is not wrapped either, since A's wrapper started it
+  ("Shell startup", one wrapper in each line of processes). One started
+  outside A's process tree (`setsid -f xterm`, a desktop launcher) asks
+  about its own programs. Narrowing this needs a test of which terminal
+  a caller sits in, which is the controlling-tty rule rejected above.
 
 ## The askpass window
 
@@ -2033,17 +2036,17 @@ Decided: 2026-12-20; last changed: 2026-12-21.
   terminal") comes after the checks that can fail.
 - When `wrap_terminal` fails, `run_unwrapped` prints why and `exec`s the
   program unwrapped, with `SSH_AUTH_SOCK` as "Where a program's requests
-  go without prompts" says, and `SSHURE_WRAPPED_TTY` naming the terminal.
+  go without prompts" says, and `SSHURE_WRAPPER_PID` naming the program
+  itself, which takes the wrapper's place.
 - `serve_program` takes `Wrapped`, starts the program and serves it. A
   program that cannot be started is reported once, after the terminal is
   restored, with exit code `PROGRAM_NOT_STARTED` (127, a shell's code for
   a command it cannot find, POSIX.1-2017 XCU 2.8.2; shells give 126 to a
   command found but not executable, and portable-pty reports both in
   words only, portable-pty 0.9.0 `cmdbuilder.rs` `search_path`).
-- The program gets `SSHURE_WRAPPED_TTY` (its pty's path, portable-pty
-  0.9.0 `MasterPty::tty_name`) and `SSHURE_WRAPPER_PID` (the wrapper's
-  pid; in an unwrapped run, the pid of the process that becomes the
-  program), for `sshure shell-init`.
+- The program gets `SSHURE_WRAPPER_PID` (the wrapper's pid; in an
+  unwrapped run, the pid of the process that becomes the program), for
+  `sshure shell-init`.
 
 **Why**
 - With output sent to a file (`sshure wrap -- sh > log`), a `y` typed for
@@ -2066,7 +2069,7 @@ Decided: 2026-12-20; last changed: 2026-12-21.
   the terminal's settings while a stand-in agent holds the answer);
   `a_wrapper_that_cannot_wrap_its_terminal_warns_and_runs_the_program`
   (standard output not the terminal: the warning, the program's exit
-  code, the agent's socket, the terminal named);
+  code, the agent's socket, the program named as its own wrapper);
   `the_startup_line_on_a_terminal_sshure_cannot_wrap_runs_the_shell_once_more`
   (a relative `XDG_RUNTIME_DIR`: the startup file runs twice, not in a
   loop); `a_program_that_cannot_be_started_is_reported_once`.
@@ -2084,8 +2087,6 @@ Decided: 2026-12-20; last changed: 2026-12-21.
 **Open**
 - No test for a resize during start-up or the window before raw mode:
   each is a few system calls wide.
-- A restart loop if `ttyname` fails is not handled (needs a sandbox with
-  its own `/dev/pts` where wrapping keeps failing).
 
 ## How the wrapper ends
 
@@ -2305,7 +2306,7 @@ Decided: 2026-12-21; last changed: 2026-12-21.
 
 ## Shell startup: `sshure shell-init` and `sshure session-socket`
 
-Decided: 2026-12-21; last changed: 2026-12-21.
+Decided: 2026-12-21; last changed: 2026-12-22.
 
 **What**
 - `sshure shell-init <sh|bash|zsh|fish> [--wrap <shell pid>]` prints one
@@ -2339,24 +2340,27 @@ Decided: 2026-12-21; last changed: 2026-12-21.
 - The wrap rule is one pure function, `shell_init::wrap_command`, over
   the shell (`ShellProcess`) and what its session decides
   (`SessionWrapping`: a person opted out, the session keeps a forwarded
-  agent, or wrapping is allowed outside a still-running wrapper's
-  terminal; `session_wrapping` reads it, from the same `session_socket_here`
+  agent, or wrapping is allowed, with the still-running wrapper the
+  environment names, if any; `session_wrapping` reads it, from the same `session_socket_here`
   value that sets the socket). A shell is wrapped when its session allows it; the
   shell's standard input and output are one terminal (the same device,
-  as the wrapper requires); that terminal is not
-  one a still-running wrapper named (`SSHURE_WRAPPED_TTY` matches and
-  `SSHURE_WRAPPER_PID` is a live process; `wrapped_terminal_here` gives
-  that terminal only while the wrapper runs, one `Option`); its arguments only make it
+  as the wrapper requires); the still-running wrapper the environment
+  names (`SSHURE_WRAPPER_PID`, `running_wrapper_here`) is not among the
+  shell's parents (`Ancestry::started_by` over `proc::ancestry`, the agent's
+  rule for which terminal asks; see the bullet on one wrapper in each
+  line of processes); its arguments only make it
   interactive or a login shell (`-i`, `-l`, `-il`, `--login`,
   `--interactive`), and are passed on; it is not a login shell on a text
   console; its program is still an executable file at its path. A login
   shell starts again as one (`-l` added for one a login program named
   `-zsh`; "The Home Manager module" has why). `/proc` is read in `shell_process`,
-  `terminal_device_at` and `wrapped_terminal_here` only; the command line is
+  `proc::ancestry`, `terminal_device_at` and `running_wrapper_here` only; the command line is
   split by `proc::arguments`, as for the agent's "Asked by" chain, but
   the shell's own process gone is an error here, where the agent shows a
-  caller gone as an empty command line. A tmux pane is a terminal of its own, so its
-  shell is wrapped too. A program in a pane not on screen waits for its
+  caller gone as an empty command line. A tmux server leaves the process
+  tree of the wrapper it started in (it detaches with `daemon`, tmux
+  commit 24721d9 `proc.c`, `proc_fork_and_daemon`), so a pane's shell is
+  wrapped too. A program in a pane not on screen waits for its
   answer until the pane is shown (keys reach only the shown pane); the
   guide names this cost (owner's choice). A person opts out with
   `SSHURE_NO_WRAP` (`wrapped_terminal::NO_WRAP_VARIABLE`, set and not
@@ -2372,21 +2376,86 @@ Decided: 2026-12-21; last changed: 2026-12-21.
   is (`draws_prompts`, the wrapper's own rule), so a `dumb` terminal is
   not wrapped and gets no warning at every shell. Test:
   `a_dumb_terminal_is_not_wrapped`.
-- The marks of a wrapped terminal (`SSHURE_WRAPPED_TTY`,
-  `SSHURE_WRAPPER_PID`), reading them (`wrapped_terminal_here`), and
+- The mark a wrapper gives its program (`SSHURE_WRAPPER_PID`), reading
+  it (`running_wrapper_here`), and
   which terminal a descriptor or a name is (`terminal_device`,
   `terminal_device_at`) live in `wrapped_terminal`, which the wrapper and
   `shell-init` share; quoting for sh and fish lives in `shell_syntax`,
   which `shell-init` and the agent's announcement share.
 - Terminals are compared by device number, `wrapped_terminal::terminal_device`
-  (`TIOCGDEV`): the shell's standard input against the terminal
-  `SSHURE_WRAPPED_TTY` names, and the wrapper's standard input against
-  its output. A terminal opened as `/dev/tty` (`xargs -o bash`) has
+  (`TIOCGDEV`): the shell's standard input against its output, and the
+  wrapper's standard input against its output. A terminal opened as
+  `/dev/tty` (`xargs -o bash`) has
   `/dev/tty` as its name and 5:0 as its `st_rdev`, but `TIOCGDEV` gives
   the terminal it stands for (Linux 6.18 `drivers/tty/tty_io.c`,
   `tty_ioctl`, `real_tty`; measured under `script`: 34817 for both the
   `/dev/tty` descriptor and `/dev/pts/1`). Test:
   `the_startup_line_leaves_a_shell_reading_the_wrapped_terminal_as_dev_tty`.
+- One wrapper in each line of processes: a shell is not wrapped when
+  the wrapper its environment names still runs and is among its parents
+  (`wrap_command`). This replaces the rule that left a shell only on the
+  terminal a still-running wrapper named (`SSHURE_WRAPPED_TTY`, now
+  removed with its only reader). A program between the wrapper and the
+  shell that runs the shell on a pty of its own, and starts from the
+  shell's startup when the shell is not on its pty, made the old rule
+  loop: Lig starts from `.zshrc` when `$LIG_TTY != $TTY` (Lig commit
+  fca2eb7 `shell/pre.zsh`), sshure's line runs before it from `.zshenv`,
+  and each saw a pty not its own and started the other again, so the
+  terminal never reached a shell prompt; a reproduction with util-linux
+  `script` standing in for Lig started 123 wrappers in 6 s. The program `sshure wrap` runs unwrapped
+  takes its place, so it is its own wrapper. When the shell's parents
+  cannot all be read (the walk stops at an unreadable parent,
+  `WalkEnd::Unread`: `hidepid`, a `sudo`) while a wrapper runs that is
+  not among those read, the shell is not wrapped
+  (`WrapDecision::CannotTell`), and `shell-init` says why: the wrapper
+  could be among those hidden. The walk records where it stopped, so a
+  shell entered into a pid namespace (`nsenter`), whose parent pid reads
+  0, counts as fully read; deriving that from the last pid being 1 got
+  it wrong (review, 2026-12-22). This holds only while the wrapper's own
+  `/proc` directory is visible: a shell of another user (`su other`)
+  under `hidepid=2` does not see it, so it counts no wrapper as running
+  and is wrapped. With `hidepid=1` or `2` the first process's files are
+  closed to other users (proc(5), man-pages 6.20), so the walk does not
+  read them: a parent pid of 1 ends it at the top (`proc::FIRST_PROCESS`,
+  whose parent pid reads 0 in its namespace), and a tmux pane's shell is
+  still wrapped. Tests:
+  `the_startup_line_leaves_a_shell_a_pty_program_inside_the_wrapper_started`
+  (fails before this rule, with a new wrapper started each time),
+  `the_startup_line_wraps_a_shell_a_wrapper_named_did_not_start`, and
+  `shell_init`'s unit tests.
+  - Cost: a terminal window started from a wrapped shell (`alacritty &`)
+    is not wrapped, and its programs are asked in the terminal it was
+    started from ("Which callers a terminal asks", the `xterm &`
+    bullet); `setsid -f` starts it outside that process tree. The guide
+    names this.
+  - Cost: GNU screen's windows are not wrapped. Its backend (`SCREEN`)
+    is a child of the client started in the wrapped shell (measured with
+    screen 5.0.3: window ← `SCREEN` ← `screen` ← shell), so the outer
+    wrapper asks while attached, and after a detach the backend has left
+    the wrapper's tree and its windows' requests go to the askpass. The
+    old rule wrapped each window. Accepted (owner's choice, 2026-12-22):
+    no rule tells screen from Lig, which look the same while attached.
+    `screen -dmS` starts the backend with the first process as its
+    parent (measured), so its windows are wrapped; the guide lists this
+    with tmux's hidden-pane wait under its known limitations.
+  - Mature tools guard against nesting by their own variable or terminal:
+    tmux refuses only with `TMUX` set and the client's terminal one of
+    its own panes (tmux commit 24721d9 `server-client.c`,
+    `server_client_check_nested`); screen's snippets use `STY`, zellij's
+    autostart `ZELLIJ`, Lig `LIG_TTY` with exemptions by variable
+    (`LIG_DISABLE`, `INSIDE_EMACS`, `MC_SID`; Lig issue #66 added the
+    last, for Midnight Commander's subshell on its own pty). None walks
+    the process tree; Lig's fish startup alone also checks its direct
+    parent against `LIG_PID` (`shell/pre.fish`).
+  - Rejected: a variable alone (set once, never cleared), since a tmux
+    server copies the environment and its panes would go unwrapped, every
+    request to the askpass; Lig's direct-parent check, since Lig sits
+    between the wrapper and the shell; the session or process group,
+    which a pty program gives the shell anew; finding the process that
+    holds the shell's pty master (`/proc/*/fdinfo`), which reads every
+    process's descriptors and still takes a terminal window started from
+    a wrapped shell for the wrapper's; a cap on nesting depth, since one
+    wrapper per line of processes already ends it.
 - The session-socket rule (`SessionEnv::session_socket`, the one rule in
   "Where a program's requests go without prompts"): an `SSH_AUTH_SOCK`
   that is a wrapped terminal's socket and is still there (an
@@ -2422,10 +2491,12 @@ Decided: 2026-12-21; last changed: 2026-12-21.
   tests at no extra process.
 - A shell given a command (`bash -ic cmd`) or an rcfile (`nix develop`)
   would run it twice if started again.
-- A tmux server started in a wrapped terminal keeps `SSHURE_WRAPPED_TTY`,
-  and a new pane can get the ended wrapper's pty number again (the
-  kernel reuses free pty numbers); the live-wrapper check keeps it from
-  being skipped.
+- A tmux server started in a wrapped terminal keeps
+  `SSHURE_WRAPPER_PID` after that wrapper ends, and the kernel can give
+  the pid to another process; only a running wrapper among the shell's
+  parents leaves the shell, so a pane is wrapped either way, unless the
+  pid now belongs to the shell or a process between the pane and it
+  (`script` in a pane).
 - After an upgrade replaces a running shell's program, its
   `/proc/<pid>/exe` reads `<path> (deleted)` (fish's `status fish-path`
   the same), and a wrapper that cannot start it closed the terminal.
@@ -2928,10 +2999,20 @@ Decided: 2026-12-20; last changed: 2026-12-22.
   (`a_request_is_read_as_shown_text` writes a raw request to check it).
 - The variables `sshure wrap` gives its program, wrapped or not, are one
   pure function, `wrap::program_env` (`SSH_AUTH_SOCK`, set or removed,
-  and with a terminal the two marks `shell-init` reads), applied to the
-  pty's command and to the unwrapped `exec` alike. Test:
-  `the_program_gets_the_agent_and_with_a_terminal_the_wrapped_marks`.
-  `SessionEnv::session_socket` stays beside `session_socket_or_no_agent`:
+  and always `SSHURE_WRAPPER_PID`, which `shell-init` reads), applied to
+  the pty's command and to the unwrapped `exec` alike. Test:
+  `the_program_gets_the_agent_and_the_wrappers_process`.
+- A process's ancestry, whether a wrapper started it, and whether a
+  `/proc` read failed because the process is gone live in `proc`, so
+  the agent (which terminal asks) and `shell-init` (which shell is
+  wrapped) share one rule. `proc::ancestry` returns an `Ancestry`: the
+  pids and where the walk stopped (`WalkEnd::Top` or `Unread`), and
+  `Ancestry::started_by` answers `StartedBy::Wrapper`, `Other` or
+  `CannotTell`; each caller decides with a `match` what a walk that left
+  parents out means. `shell_init::wrap_command` returns a
+  `WrapDecision` (`Leave`, `Restart`, `CannotTell`); `wrap_line` turns
+  `CannotTell` into the message.
+- `SessionEnv::session_socket` stays beside `session_socket_or_no_agent`:
   folding it in would trade a function that cannot fail for an
   `expect`.
 - Agent: `ClientSocket`, `Caller`, `Action<K>`, `agent::listening`, and

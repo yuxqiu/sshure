@@ -10,17 +10,20 @@
   zsh,
   fish,
   openssh,
+  util-linux,
   # The Rust in rust-toolchain.toml (flake.nix).
   toolchain,
 }:
 let
   # What the tests run: `less`, `sh`, the shells `sshure shell-init` is for,
-  # `ssh-agent` and `ssh-keygen`. The dev shell (flake.nix) takes the same.
+  # `ssh-agent` and `ssh-keygen`, and util-linux's `script`. The dev shell
+  # (flake.nix) takes the same.
   testTools = [
     less
     zsh
     fish
     openssh
+    util-linux
   ];
 
   rustPlatform = makeRustPlatform {

@@ -11,12 +11,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
+use crate::proc::{self, Ancestry, StartedBy};
 use crate::session_socket::{
     NoAgent, SessionSocket, say_no_agent, say_to_a_person, session_socket_here,
 };
 use crate::shell_syntax::{Syntax, quoted};
 use crate::wrapped_terminal::{
-    NO_WRAP_VARIABLE, draws_prompts, terminal_device_at, wrapped_terminal_here,
+    NO_WRAP_VARIABLE, draws_prompts, running_wrapper_here, terminal_device_at,
 };
 
 /// The shell whose startup file runs `sshure shell-init`, as `/proc` shows
@@ -26,6 +27,8 @@ pub(crate) struct ShellProcess {
     /// Its terminal's device number (`wrapped_terminal::terminal_device`),
     /// when its standard input and output are the same terminal.
     pub terminal: Option<u64>,
+    /// It and its parents, as `proc::ancestry` gives them.
+    pub ancestry: Ancestry,
     /// Its `TERM`, as it passed it to `sshure shell-init`.
     pub term: Option<OsString>,
     /// Its name (`argv[0]`): a login program names a login shell with a
@@ -61,21 +64,40 @@ pub(crate) enum SessionWrapping {
     /// Its requests go to a forwarded agent (`SessionSocket::Forwarded`):
     /// they never reach sshure, so no terminal of it asks.
     KeepsForwardedAgent,
-    /// Its shells are wrapped where `wrap_command` says. `wrapped_terminal`
-    /// is the terminal of a wrapper that still runs, as
-    /// `wrapped_terminal_here` gives it.
-    Allowed { wrapped_terminal: Option<u64> },
+    /// Its shells are wrapped where `wrap_command` says. `running_wrapper`
+    /// is the process of the wrapper its environment names, while that
+    /// still runs (`running_wrapper_here`).
+    Allowed { running_wrapper: Option<u32> },
+}
+
+/// What `wrap_command` decides for a shell.
+#[derive(Debug, PartialEq)]
+pub(crate) enum WrapDecision {
+    /// Leave the shell as it is.
+    Leave,
+    /// Start it again inside `sshure wrap`: its program, then its
+    /// arguments.
+    Restart(Vec<OsString>),
+    /// Leave it, and say why: the wrapper `wrapper` runs and is not among
+    /// the parents `/proc` shows, but some are left out, and it could be
+    /// one of them.
+    CannotTell { wrapper: u32 },
 }
 
 /// Whether to start `shell` again inside `sshure wrap`, and with what. It
 /// is when:
 /// - its session allows it (`SessionWrapping::Allowed`): no person opted
 ///   out and it does not keep a forwarded agent;
-/// - its standard input and output are a terminal, and that is not the
-///   terminal of a wrapper that still runs (`wrapped_terminal`): `sshure wrap` names
-///   its pty, or the terminal when it cannot wrap it, so a shell runs
-///   there once more at most. A tmux pane is a terminal of its own, so its
-///   shell is wrapped too;
+/// - its standard input and output are a terminal;
+/// - the wrapper that still runs (`running_wrapper`) did not start it
+///   (`proc::Ancestry::started_by`): one sshure wrapper runs in each line of
+///   processes, so a program between it and the shell that gives the
+///   shell a pty of its own (Lig, `script`) starts no wrapper again. That
+///   holds for the program `sshure wrap` runs unwrapped too, which takes
+///   its place. A tmux server leaves the process tree of the wrapper it
+///   started in, so a pane's shell is wrapped. A shell that would be
+///   wrapped but whose parents cannot all be read, so that the wrapper
+///   could be among those left out, is `WrapDecision::CannotTell`;
 /// - its arguments only make it interactive or a login shell (`-i`, `-l`,
 ///   `-il`, `--login`, `--interactive`): it starts again with the same
 ///   arguments, so one given a command or an rcfile (`bash -ic ...`,
@@ -90,24 +112,40 @@ pub(crate) enum SessionWrapping {
 /// A login shell starts again as one, so its login startup runs once,
 /// inside the wrapper: one a login program named (`Login::ByName`) is
 /// given `-l`, since its name is not kept.
-pub(crate) fn wrap_command(shell: ShellProcess, session: SessionWrapping) -> Option<Vec<OsString>> {
-    let SessionWrapping::Allowed { wrapped_terminal } = session else {
-        return None;
+pub(crate) fn wrap_command(shell: ShellProcess, session: SessionWrapping) -> WrapDecision {
+    let SessionWrapping::Allowed { running_wrapper } = session else {
+        return WrapDecision::Leave;
     };
+    let Some(command) = restart_command(&shell) else {
+        return WrapDecision::Leave;
+    };
+    let Some(wrapper) = running_wrapper else {
+        return WrapDecision::Restart(command);
+    };
+    match shell.ancestry.started_by(wrapper) {
+        StartedBy::Wrapper => WrapDecision::Leave,
+        StartedBy::CannotTell => WrapDecision::CannotTell { wrapper },
+        StartedBy::Other => WrapDecision::Restart(command),
+    }
+}
+
+/// The command that starts `shell` again, with what `wrap_command` asks
+/// of the shell itself, or `None` when it is not to be.
+fn restart_command(shell: &ShellProcess) -> Option<Vec<OsString>> {
     let terminal = shell.terminal?;
-    if wrapped_terminal == Some(terminal) || !draws_prompts(shell.term.as_deref()) {
+    if !draws_prompts(shell.term.as_deref()) {
         return None;
     }
     let login = login(&shell.name, &shell.args)?;
     if login != Login::No && on_text_console(terminal) {
         return None;
     }
-    let program = shell.program?;
+    let program = shell.program.as_ref()?;
     let as_login = (login == Login::ByName).then(|| OsString::from("-l"));
     Some(
-        std::iter::once(program.into_os_string())
+        std::iter::once(program.clone().into_os_string())
             .chain(as_login)
-            .chain(shell.args)
+            .chain(shell.args.iter().cloned())
             .collect(),
     )
 }
@@ -220,7 +258,7 @@ fn session_wrapping(session_socket: &Result<SessionSocket, NoAgent>) -> SessionW
         SessionWrapping::KeepsForwardedAgent
     } else {
         SessionWrapping::Allowed {
-            wrapped_terminal: wrapped_terminal_here(),
+            running_wrapper: running_wrapper_here(),
         }
     }
 }
@@ -236,8 +274,13 @@ fn wrap_line(
         return Ok(None);
     };
     let session = session_wrapping(session_socket);
-    let Some(shell) = wrap_command(shell_process(pid)?, session) else {
-        return Ok(None);
+    let shell = match wrap_command(shell_process(pid)?, session) {
+        WrapDecision::Leave => return Ok(None),
+        WrapDecision::CannotTell { wrapper } => anyhow::bail!(
+            "cannot tell whether sshure wrap (process {wrapper}) started this shell: \
+             /proc does not show all its parents"
+        ),
+        WrapDecision::Restart(shell) => shell,
     };
     let sshure = std::env::current_exe().context("finding sshure's own program")?;
     Ok(Some(StartupLine::Wrap { sshure, shell }))
@@ -255,18 +298,20 @@ fn socket_line(session_socket: Result<SessionSocket, NoAgent>) -> StartupLine {
 /// Process `pid` as `/proc` shows it (proc_pid_cmdline(5), proc_pid_exe(5),
 /// proc_pid_fd(5), man-pages 6.20).
 fn shell_process(pid: u32) -> anyhow::Result<ShellProcess> {
-    let proc = PathBuf::from(format!("/proc/{pid}"));
-    let cmdline = std::fs::read(proc.join("cmdline"))
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    let cmdline = std::fs::read(proc_dir.join("cmdline"))
         .with_context(|| format!("reading the command line of process {pid}"))?;
-    let mut words = crate::proc::arguments(&cmdline)
+    let mut words = proc::arguments(&cmdline)
         .into_iter()
         .map(|arg| OsString::from_vec(arg.to_vec()));
     let name = words.next().unwrap_or_default();
     let args = words.collect();
-    let program = std::fs::read_link(proc.join("exe"))
+    let ancestry =
+        proc::ancestry(pid).with_context(|| format!("reading the parents of process {pid}"))?;
+    let program = std::fs::read_link(proc_dir.join("exe"))
         .ok()
         .filter(|path| is_executable_file(path));
-    let fd = |fd: u32| terminal_device_at(&proc.join("fd").join(fd.to_string()));
+    let fd = |fd: u32| terminal_device_at(&proc_dir.join("fd").join(fd.to_string()));
     // The wrapper needs one terminal on both (`sshure wrap`).
     let terminal = match (fd(0), fd(1)) {
         (Some(input), Some(output)) if input == output => Some(input),
@@ -274,6 +319,7 @@ fn shell_process(pid: u32) -> anyhow::Result<ShellProcess> {
     };
     Ok(ShellProcess {
         terminal,
+        ancestry,
         term: std::env::var_os("TERM"),
         name,
         args,
@@ -288,10 +334,14 @@ fn is_executable_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proc::{WalkEnd, tests::walk_that_stopped as ancestry};
 
     fn shell(terminal: Option<u64>, args: &[&str], program: Option<&str>) -> ShellProcess {
         ShellProcess {
             terminal,
+            // The shell, a terminal emulator, a session manager, the first
+            // process: a terminal no wrapper started.
+            ancestry: ancestry(&[400, 300, 200, 1], WalkEnd::Top),
             term: Some("xterm-256color".into()),
             name: "bash".into(),
             args: args.iter().map(OsString::from).collect(),
@@ -301,15 +351,25 @@ mod tests {
 
     /// A session that allows wrapping, with no wrapper running.
     const ALLOWED: SessionWrapping = SessionWrapping::Allowed {
-        wrapped_terminal: None,
+        running_wrapper: None,
     };
+
+    /// The command `wrap_command` restarts `shell` with in `session`, or
+    /// `None` when it leaves it.
+    fn wrapped(shell: ShellProcess, session: SessionWrapping) -> Option<Vec<OsString>> {
+        match wrap_command(shell, session) {
+            WrapDecision::Restart(command) => Some(command),
+            WrapDecision::Leave => None,
+            cannot_tell => panic!("{cannot_tell:?}"),
+        }
+    }
 
     fn words(words: &[&str]) -> Option<Vec<OsString>> {
         Some(words.iter().map(OsString::from).collect())
     }
 
     #[test]
-    fn an_interactive_shell_on_a_terminal_no_running_wrapper_has_is_wrapped() {
+    fn an_interactive_shell_on_a_terminal_is_wrapped() {
         let pts = Some(34823);
         for args in [
             &[][..],
@@ -322,30 +382,69 @@ mod tests {
             let mut expected = vec!["/made/up/bash"];
             expected.extend_from_slice(args);
             assert_eq!(
-                wrap_command(shell(pts, args, Some("/made/up/bash")), ALLOWED),
+                wrapped(shell(pts, args, Some("/made/up/bash")), ALLOWED),
                 words(&expected)
             );
         }
-        // Another terminal's wrapper.
-        assert!(
-            wrap_command(
-                shell(pts, &[], Some("/b")),
-                SessionWrapping::Allowed {
-                    wrapped_terminal: Some(34819)
-                }
-            )
-            .is_some()
+    }
+
+    #[test]
+    fn a_shell_a_running_wrapper_started_is_left_as_it_is() {
+        const WRAPPER: u32 = 100;
+        let session = SessionWrapping::Allowed {
+            running_wrapper: Some(WRAPPER),
+        };
+        let under = |parents: &[u32]| ShellProcess {
+            ancestry: ancestry(parents, WalkEnd::Top),
+            ..shell(Some(34823), &["-i"], Some("/b"))
+        };
+        // zsh ← sshure wrap ← terminal.
+        assert_eq!(wrapped(under(&[400, WRAPPER, 1]), session), None);
+        // zsh ← Lig ← zsh ← sshure wrap ← terminal: Lig gives the inner
+        // zsh a pty of its own.
+        assert_eq!(wrapped(under(&[402, 401, 400, WRAPPER, 1]), session), None);
+        // The program `sshure wrap` runs unwrapped took its place.
+        assert_eq!(wrapped(under(&[WRAPPER, 1]), session), None);
+        // A tmux pane: its server left the wrapper's process tree.
+        assert_eq!(
+            wrapped(under(&[402, 401, 1]), session),
+            words(&["/b", "-i"])
         );
     }
 
     #[test]
-    fn a_shell_is_left_alone_on_a_wrapped_or_no_terminal_with_a_command_or_a_gone_program() {
-        let pts = Some(34823);
-        let left = |shell: ShellProcess, session| wrap_command(shell, session).is_none();
-        let wrapped_here = SessionWrapping::Allowed {
-            wrapped_terminal: pts,
+    fn a_shell_whose_parents_cannot_all_be_read_is_not_wrapped_while_a_wrapper_runs() {
+        let session = SessionWrapping::Allowed {
+            running_wrapper: Some(100),
         };
-        assert!(left(shell(pts, &["-i"], Some("/b")), wrapped_here));
+        // The walk ended below a process `/proc` hides (a `sudo`).
+        let hidden_above = |args: &[&str]| ShellProcess {
+            ancestry: ancestry(&[402, 401], WalkEnd::Unread),
+            ..shell(Some(34823), args, Some("/b"))
+        };
+        assert_eq!(
+            wrap_command(hidden_above(&["-i"]), session),
+            WrapDecision::CannotTell { wrapper: 100 }
+        );
+        // The wrapper found below the parents left out.
+        let under_the_wrapper = ShellProcess {
+            ancestry: ancestry(&[402, 100], WalkEnd::Unread),
+            ..hidden_above(&["-i"])
+        };
+        assert_eq!(wrapped(under_the_wrapper, session), None);
+        // A shell left as it is for another reason needs no reason given.
+        assert_eq!(wrapped(hidden_above(&["-c", "true"]), session), None);
+        // With no wrapper running, none can be hidden.
+        assert_eq!(
+            wrapped(hidden_above(&["-i"]), ALLOWED),
+            words(&["/b", "-i"])
+        );
+    }
+
+    #[test]
+    fn a_shell_is_left_alone_on_no_terminal_with_a_command_or_a_gone_program() {
+        let pts = Some(34823);
+        let left = |shell: ShellProcess, session| wrapped(shell, session).is_none();
         assert!(left(shell(None, &["-i"], Some("/b")), ALLOWED));
         // A session a person opted out of, or that keeps a forwarded agent.
         for session in [
@@ -391,28 +490,25 @@ mod tests {
         };
         // Named a login shell by sshd or login(1): `-l` keeps it one.
         assert_eq!(
-            wrap_command(named_login(pts, &[]), ALLOWED),
+            wrapped(named_login(pts, &[]), ALLOWED),
             words(&["/made/up/zsh", "-l"])
         );
         assert_eq!(
-            wrap_command(named_login(serial, &[]), ALLOWED),
+            wrapped(named_login(serial, &[]), ALLOWED),
             words(&["/made/up/zsh", "-l"])
         );
         // Made one by its arguments: they are kept, and no `-l` added.
         for args in [&["-l"][..], &["-il"], &["--login"]] {
             let mut expected = vec!["/made/up/zsh"];
             expected.extend_from_slice(args);
-            assert_eq!(
-                wrap_command(named_login(pts, args), ALLOWED),
-                words(&expected)
-            );
+            assert_eq!(wrapped(named_login(pts, args), ALLOWED), words(&expected));
         }
         // On a text console a login shell is left as it is, however it
         // is one; another shell there is wrapped.
-        assert!(wrap_command(named_login(console, &[]), ALLOWED).is_none());
-        assert!(wrap_command(shell(console, &["-l"], Some("/b")), ALLOWED).is_none());
+        assert!(wrapped(named_login(console, &[]), ALLOWED).is_none());
+        assert!(wrapped(shell(console, &["-l"], Some("/b")), ALLOWED).is_none());
         assert_eq!(
-            wrap_command(shell(console, &["-i"], Some("/b")), ALLOWED),
+            wrapped(shell(console, &["-i"], Some("/b")), ALLOWED),
             words(&["/b", "-i"])
         );
     }

@@ -1,6 +1,6 @@
 # Runs a login bash, zsh and fish in a pty (util-linux `script`), in a
 # home made of the Home Manager files given as $1 (`home-files`), whose
-# login startup prints `login:` and the wrapped terminal and then ends the
+# login startup prints `login:` and its wrapper's process and then ends the
 # shell inside the wrapper. Fails unless each shell ran its login startup
 # exactly once, inside the wrapper: so the shell the wrapper started was a
 # login shell too. Each shell is started as a login program starts it,
@@ -18,7 +18,7 @@ XDG_RUNTIME_DIR=$(mktemp -d)
 chmod 700 "$XDG_RUNTIME_DIR"
 export XDG_RUNTIME_DIR
 export TERM=xterm-256color
-unset SSH_AUTH_SOCK SSH_CONNECTION SSHURE_WRAPPED_TTY SSHURE_WRAPPER_PID SSHURE_NO_WRAP
+unset SSH_AUTH_SOCK SSH_CONNECTION SSHURE_WRAPPER_PID SSHURE_NO_WRAP
 
 for shell in bash zsh fish; do
   status=0
@@ -31,7 +31,7 @@ for shell in bash zsh fish; do
     exit 1
   fi
   logins=$(printf '%s\n' "$out" | grep -c 'login:' || true)
-  inside=$(printf '%s\n' "$out" | grep -c 'login:/dev/pts/' || true)
+  inside=$(printf '%s\n' "$out" | grep -c 'login:[0-9][0-9]*\.' || true)
   if [ "$logins" != 1 ] || [ "$inside" != 1 ]; then
     echo "$shell did not run its login startup once, inside the wrapper:" >&2
     printf '%s\n' "$out" >&2

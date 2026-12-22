@@ -1531,3 +1531,61 @@
   `ssh-add -c` sentence is gone; removals and locking are listed with
   signing. References in DECISIONS, HANDOFF, DEVELOPMENT, the manual
   setup and the module point to the guide.
+
+## 2026-12-22 04:15 UTC
+
+- Releases: v0.1.0 failed to build at first, because libghostty-vt's
+  Zig build read the repo's own tag through git and rejected it; the
+  release now builds outside the checkout (`CARGO_TARGET_DIR`), and the
+  tag was moved to the fixed commit once CI passed. The Nix package no
+  longer keeps the Rust toolchain in its closure (52 MiB instead of
+  1.3 GiB); master is 0.1.1, not yet released.
+- A shell never reached its prompt with sshure's startup line in
+  `.zshenv` and Lig's in `.zshrc`: each saw a pty that was
+  not their own and started the other again (123 wrappers in 6 s in a
+  reproduction with `script` standing in for Lig). Researched how tmux,
+  screen, zellij, byobu, Lig and others avoid nesting; none walks the
+  process tree. The owner approved the rule: leave a shell whose parents
+  include the running wrapper its environment names.
+  - `proc::ancestry` and `proc::started_by` moved from the agent, so
+    the agent and `shell-init` share one rule.
+  - `SSHURE_WRAPPED_TTY` is removed, as nothing reads it now; tests and
+    the login-startup check mark a wrapper's programs by
+    `SSHURE_WRAPPER_PID`.
+  - New test `the_startup_line_leaves_a_shell_a_pty_program_inside_the_wrapper_started`
+    fails on the previous commit with the same loop, and passes now.
+  - Cost, named in the guide: a terminal window started from a wrapped
+    shell asks in the terminal it was started from (`setsid -f` avoids
+    it).
+
+## 2026-12-22 04:40 UTC
+
+- Thermos reviewed the shell-hang fix: no blocking bugs. Fixed: stale
+  text from the removed tty rule (the Home Manager option, DECISIONS,
+  comments), the hidepid wording, a shared `PATH` lookup in the tests.
+- Owner decisions:
+  - GNU screen windows are no longer wrapped (screen 5.0.3 runs
+    `SCREEN` as a child of the client); the guide lists it with tmux's
+    hidden-pane wait, with `screen -dmS` as the way to get prompts per
+    window (measured: the backend's parent is then pid 1).
+  - The parent walk returns a typed `proc::Ancestry` (pids and where it
+    stopped), `Ancestry::started_by` a `StartedBy`, and `wrap_command`
+    a `WrapDecision`. A shell entered into a pid namespace no longer
+    reads as having hidden parents.
+- Version bumped to 0.1.2 for this fix; 0.1.1 is to be released as it
+  is.
+
+## 2026-12-22 05:40 UTC
+
+- Second thermos round on the whole change: no correctness bugs; the
+  agent's behaviour is unchanged from HEAD. Applied:
+  - A parent pid of 1 ends the walk at the top without reading pid 1,
+    which `hidepid` hides, so tmux panes stay wrapped there.
+  - `asking_terminal` matches every `ClientSocket` variant again;
+    `wrap_command` no longer carries a tuple; one shared test builder
+    for `Ancestry`; stale and misplaced docs fixed.
+  - The pty-program test now sets `SHELL`: util-linux `script` falls
+    back to the login shell (`lib/default_shell.c`), and with zsh there
+    the test failed (shown by running it so).
+- A pre-existing test, `one_agent_at_a_time_holds_the_lock`, failed once
+  in four full runs; noted under Open points in HANDOFF.

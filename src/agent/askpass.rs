@@ -18,7 +18,7 @@ pub enum NoTerminal {
     /// The client came to the agent's own socket.
     AgentSocket,
     /// The client came to a terminal's socket, but that terminal's wrapper
-    /// did not start it (`caller::started_by`).
+    /// did not start it (`proc::Ancestry::started_by`).
     NotStartedByWrapper,
     /// The terminal's wrapper could not take the request: it is ending or
     /// gone, or no stream could be made for it.

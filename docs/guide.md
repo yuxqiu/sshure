@@ -41,6 +41,11 @@ Some shells are left alone:
 - The login shell on a text console (Ctrl+Alt+F3, say). A desktop you
   start from there would otherwise ask on a console you can't see. Type
   `zsh` (or your shell) there if you want prompts on the console.
+- Shells that a terminal showing prompts started, even on a terminal of
+  their own (a program like Lig, or a terminal window you open from it
+  with `alacritty &`). Programs in such a window are asked in the
+  terminal you opened it from. To give the window its own prompts, open
+  it from your desktop, or with `setsid -f alacritty`.
 - Shells you opt out: set `SSHURE_NO_WRAP=1` before the shell starts
   (`SSHURE_NO_WRAP=1 zsh`). For every pane of a tmux server, put
   `set-environment -g SSHURE_NO_WRAP 1` in your tmux configuration.
@@ -63,8 +68,8 @@ says so and starts your shell anyway, without prompts.
 ## Where requests are asked
 
 - **In the terminal** a program was started from.
-- **In its tmux or screen pane.** If that pane isn't on screen (another
-  window, a detached session), the request waits until you go to it.
+- **In its tmux pane.** See the limitations below for panes that aren't
+  on screen, and for GNU screen.
 - **In the askpass window** for everything a terminal's shell didn't
   start: desktop apps such as a Git client, editors that detach from the
   terminal (`code .`), background services, programs in Toolbox or
@@ -79,6 +84,15 @@ says so and starts your shell anyway, without prompts.
 
 ## Known limitations
 
+- tmux and GNU screen:
+  - A request from a tmux pane that isn't on screen (another window, a
+    detached session) waits until you go to that pane.
+  - GNU screen started from a terminal (`screen`) runs inside that
+    terminal's sshure, so its windows don't get prompts of their own.
+    While attached, the terminal asks over screen; after you detach,
+    requests from its windows go to the askpass window. Start the
+    session detached (`screen -dmS work`, then `screen -r work`) to give
+    each window its own prompts.
 - If you've scrolled back, a prompt can appear below what you're looking
   at; check before pressing `y`.
 - After a prompt over a full-screen program, images (kitty graphics,

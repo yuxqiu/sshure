@@ -1,12 +1,27 @@
 # Handoff
 
-Last updated: 2026-12-22 01:54 UTC
+Last updated: 2026-12-22 05:40 UTC
 
 ## Current state
 
 - Steps 1 to 3 are implemented and pass their checks, and the package
-  half of step 4 is done. The initial commit exists; the work since is
-  staged or unstaged on top of it.
+  half of step 4 is done. v0.1.0 is released; master (ea6ee0a) is
+  version 0.1.1, whose release is not published yet.
+- Not committed: the fix for a shell that never reached its prompt with
+  sshure's startup line and Lig's both in its startup files: they
+  started each other again without end; a shell is now left as it is
+  when the running wrapper its environment names is among its parents
+  (DECISIONS, "Shell startup", the bullet on one wrapper in each line of
+  processes). `SSHURE_WRAPPED_TTY` is removed. Checked: fmt, clippy,
+  docs, all tests twice, the new test failing on the old code, `nix
+  flake check`. Thermos reviewed it (no blocking bugs); after it, owner
+  decisions: GNU screen windows are no longer wrapped, listed with
+  tmux under the guide's known limitations; the parent walk returns a
+  typed `proc::Ancestry` and `wrap_command` a `WrapDecision`. A second
+  thermos round found no bugs; its fixes are in (a parent pid of 1 ends
+  the walk, so `hidepid` no longer stops tmux panes being wrapped; the
+  pty-program test sets `SHELL`, which it needed on a zsh user's
+  machine).
   - `sshure wrap -- CMD` draws the prompt over the running program. See
     `src/wrap/` and the decisions on the screen model (libghostty-vt),
     whole sequences, pausing, the prompt layout and key input.
@@ -94,8 +109,9 @@ Last updated: 2026-12-22 01:54 UTC
 
 ## Next actions
 
-1. Commit the work (owner's call; nothing is committed since the first
-   commit).
+1. Publish 0.1.1 as it is (ea6ee0a); then commit the shell-hang fix
+   with the version bumped to 0.1.2 and release that (owner's choice).
+   `docs/RUNBOOK.md` has the release commands.
 2. Owner, deciding: the items under **Open** in each DECISIONS subject.
    The state and API survey's proposals are all built ("Code
    structure").
@@ -133,6 +149,10 @@ Each step ends in something checked by a test or a run, before the next.
 
 ## Open points
 
+- `agent::listening::tests::one_agent_at_a_time_holds_the_lock` failed
+  once (2026-12-22, its last lock attempt found the lock still held).
+  Likely cause, not checked: another test thread forking while the lock
+  file is open, so the child shares the `flock` until it `exec`s.
 - A wrapper that holds program output during a prompt notices the program
   exiting only after the prompt is answered (the reader is waiting for its
   acknowledgement, not reading). Requests still get an answer Left as is (owner, 2026-12-22).

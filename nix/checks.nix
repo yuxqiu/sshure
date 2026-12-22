@@ -159,23 +159,23 @@ in
 
   # With `shellHook`, a login bash, zsh and fish started as a login program
   # starts them run their login startup once, inside the wrapper (each
-  # prints `login:` and its wrapped terminal there, then ends).
+  # prints `login:` and its wrapper's process there, then ends).
   login-startup =
     let
-      loginLine = ''echo "login:$SSHURE_WRAPPED_TTY"'';
+      loginLine = ''echo "login:$SSHURE_WRAPPER_PID."'';
       hooked = homeWith {
         services.sshure.shellHook = true;
         programs.bash = {
           enable = true;
           profileExtra = loginLine;
-          bashrcExtra = lib.mkAfter ''if [ -n "$SSHURE_WRAPPED_TTY" ]; then exit; fi'';
+          bashrcExtra = lib.mkAfter ''if [ -n "$SSHURE_WRAPPER_PID" ]; then exit; fi'';
         };
         programs.zsh = {
           enable = true;
           # .zlogin, the last file a login zsh reads.
           loginExtra = ''
             ${loginLine}
-            if [[ -n $SSHURE_WRAPPED_TTY ]]; then exit; fi
+            if [[ -n $SSHURE_WRAPPER_PID ]]; then exit; fi
           '';
         };
         programs.fish = {
@@ -183,7 +183,7 @@ in
           loginShellInit = loginLine;
           # `exit` in config.fish only ends the file (fish's `exit` doc).
           interactiveShellInit = lib.mkAfter ''
-            if set -q SSHURE_WRAPPED_TTY; kill -HUP $fish_pid; end
+            if set -q SSHURE_WRAPPER_PID; kill -HUP $fish_pid; end
           '';
         };
       };

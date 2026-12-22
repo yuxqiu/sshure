@@ -42,13 +42,10 @@ pub fn runtime_dir(dir: &Path) -> PathBuf {
     runtime_dir
 }
 
-/// `snippet` with `{tty}` and `{wrapper}` replaced by the names of the
-/// variables that mark a wrapped terminal (`sshure::wrapped_terminal`).
+/// `snippet` with `{wrapper}` replaced by the name of the variable that
+/// names the wrapper a program runs in (`sshure::wrapped_terminal`).
 pub fn with_marks(snippet: &str) -> String {
-    use sshure::wrapped_terminal::{WRAPPED_TTY_VARIABLE, WRAPPER_PID_VARIABLE};
-    snippet
-        .replace("{tty}", WRAPPED_TTY_VARIABLE)
-        .replace("{wrapper}", WRAPPER_PID_VARIABLE)
+    snippet.replace("{wrapper}", sshure::wrapped_terminal::WRAPPER_PID_VARIABLE)
 }
 
 /// The terminal's side of the pty: keys typed, and the terminal's replies

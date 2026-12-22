@@ -9,7 +9,7 @@ use common::{StandInAgent, Wrapped, runtime_dir, with_marks};
 use sshure::wrapped_terminal::{NO_WRAP_VARIABLE, WRAPPER_PID_VARIABLE};
 
 /// A shell's startup file and its environment, for the startup tests: the
-/// file prints `rc:<SSHURE_WRAPPED_TTY>.` and then runs the line `sshure
+/// file prints `rc:<SSHURE_WRAPPER_PID>.` and then runs the line `sshure
 /// shell-init --wrap` prints, as the Home Manager module writes it.
 struct ShellSetup {
     /// Where the shell reads the startup file, relative to the home.
@@ -17,38 +17,28 @@ struct ShellSetup {
     /// The line that prints the marker, in the shell's language, with the
     /// placeholders `with_marks` fills.
     marker: &'static str,
-    /// Lines that set `SSHURE_WRAPPED_TTY` to this shell's terminal when
-    /// `SSHURE_WRAPPER_PID` is `{pid}`, as a terminal inherits them from a
-    /// wrapper that has since ended and whose pty number is reused; with
-    /// the placeholders `with_marks` fills.
-    left_by_an_ended_wrapper: &'static str,
     /// The shell `sshure shell-init` is told it is (`bash`, `zsh`, `fish`).
     shell: &'static str,
     /// Variables naming the home's configuration, for shells that need them.
     env: &'static [(&'static str, &'static str)],
 }
 
-const SH_LEFT_BY_AN_ENDED_WRAPPER: &str =
-    "if [ \"${{wrapper}-}\" = {pid} ]; then export {tty}=\"$(tty)\"; fi";
 const BASH: ShellSetup = ShellSetup {
     startup_file: ".bashrc",
-    marker: "echo \"rc:${{tty}-}.\"",
-    left_by_an_ended_wrapper: SH_LEFT_BY_AN_ENDED_WRAPPER,
+    marker: "echo \"rc:${{wrapper}-}.\"",
     shell: "bash",
     env: &[],
 };
 // An .zshrc of its own also keeps zsh from offering its first-run setup.
 const ZSH: ShellSetup = ShellSetup {
     startup_file: ".zshrc",
-    marker: "echo \"rc:${{tty}-}.\"",
-    left_by_an_ended_wrapper: SH_LEFT_BY_AN_ENDED_WRAPPER,
+    marker: "echo \"rc:${{wrapper}-}.\"",
     shell: "zsh",
     env: &[("ZDOTDIR", "")],
 };
 const FISH: ShellSetup = ShellSetup {
     startup_file: ".config/fish/config.fish",
-    marker: "echo \"rc:${tty}.\"",
-    left_by_an_ended_wrapper: "if test \"${wrapper}\" = {pid}\n    set -gx {tty} (tty)\nend",
+    marker: "echo \"rc:${wrapper}.\"",
     shell: "fish",
     env: &[("XDG_CONFIG_HOME", ".config")],
 };
@@ -67,6 +57,25 @@ fn startup_line(shell: &str) -> String {
         .replace("@sshure@", env!("CARGO_BIN_EXE_sshure"))
         .replace("@shell@", shell)
         .replace("@wrap@", wrap)
+}
+
+/// The file `name` in the first directory of the test's `PATH` that has
+/// it.
+fn program_on_path(name: &str) -> std::path::PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| panic!("{name} is not on PATH"))
+}
+
+/// Each time the startup file ran, in order, the wrapper its shell's
+/// environment named: the pid of each `rc:<pid>.` marker, empty for none.
+fn startup_markers(contents: &str) -> Vec<&str> {
+    contents
+        .split("rc:")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('.').map(|(pid, _)| pid))
+        .collect()
 }
 
 /// Starts `shell` in a plain test pty with a stand-in agent (returned), its startup
@@ -102,52 +111,47 @@ fn start_with_startup_line(
 
 /// The startup line starts an interactive shell again inside `sshure wrap`, with
 /// its arguments, and there leaves it as it is: the startup file runs
-/// once outside the wrapper and once inside. `extra_env` and
-/// `before_startup_line` set up the terminal before the startup line runs.
+/// once outside the wrapper and once inside. `extra_env` sets up the
+/// terminal.
 fn the_startup_line_wraps_once(
     setup: &ShellSetup,
     shell: &[&str],
     extra_env: &[(&str, std::ffi::OsString)],
-    before_startup_line: &str,
 ) {
     let dir = tempfile::tempdir().unwrap();
-    let (mut wrapped, _agent) =
-        start_with_startup_line(dir.path(), setup, shell, extra_env, before_startup_line);
+    let (mut wrapped, _agent) = start_with_startup_line(dir.path(), setup, shell, extra_env, "");
     wrapped.wait_for_screen("the startup file to run inside the wrapper", |s| {
-        s.contents().contains("rc:/dev/pts/")
-    });
-    wrapped.type_keys(with_marks("echo \"in:${tty}:\"\r").as_bytes());
-    wrapped.wait_for_screen("the wrapped shell to run a command", |s| {
-        s.contents().contains("in:/dev/pts/")
+        startup_markers(&s.contents()).len() == 2
     });
     let contents = wrapped.contents();
-    let wrapped_tty = contents
-        .split("rc:")
-        .find_map(|rest| rest.strip_prefix("/dev/pts/"))
-        .and_then(|rest| rest.split('.').next())
-        .unwrap();
-    assert!(
-        contents.contains("rc:.") && contents.contains(&format!("in:/dev/pts/{wrapped_tty}:")),
-        "{contents}"
-    );
-    assert_eq!(contents.matches("rc:").count(), 2, "{contents}");
+    let [outside, inside] = startup_markers(&contents)[..] else {
+        panic!("{contents}")
+    };
+    assert!(!inside.is_empty() && inside != outside, "{contents}");
+    let wrapper = inside.to_owned();
+    wrapped.type_keys(with_marks("echo \"in:${wrapper}:\"\r").as_bytes());
+    wrapped.wait_for_screen("the wrapped shell to run a command", |s| {
+        s.contents().contains(&format!("in:{wrapper}:"))
+    });
+    let contents = wrapped.contents();
+    assert_eq!(startup_markers(&contents).len(), 2, "{contents}");
     wrapped.type_keys(b"exit\r");
     wrapped.wait_for_exit();
 }
 
 #[test]
 fn the_startup_line_wraps_bash_once() {
-    the_startup_line_wraps_once(&BASH, &["bash", "-i"], &[], "");
+    the_startup_line_wraps_once(&BASH, &["bash", "-i"], &[]);
 }
 
 #[test]
 fn the_startup_line_wraps_a_zsh_login_shell_once() {
-    the_startup_line_wraps_once(&ZSH, &["zsh", "-l"], &[], "");
+    the_startup_line_wraps_once(&ZSH, &["zsh", "-l"], &[]);
 }
 
 #[test]
 fn the_startup_line_wraps_fish_once() {
-    the_startup_line_wraps_once(&FISH, &["fish", "-i"], &[], "");
+    the_startup_line_wraps_once(&FISH, &["fish", "-i"], &[]);
 }
 
 /// A shell a login program started (named `-zsh`, with no arguments) is
@@ -164,7 +168,7 @@ fn a_shell_named_a_login_shell_is_wrapped_as_one(setup: &ShellSetup, name: &str,
         "",
     );
     wrapped.wait_for_screen("the startup file to run inside the wrapper", |s| {
-        s.contents().contains("rc:/dev/pts/")
+        startup_markers(&s.contents()).len() == 2
     });
     wrapped.type_keys(format!("{is_login}\r").as_bytes());
     wrapped.wait_for_screen("the wrapped shell to say it is a login shell", |s| {
@@ -197,11 +201,11 @@ fn the_startup_line_leaves_a_shell_reading_the_wrapped_terminal_as_dev_tty() {
     let (mut wrapped, _agent) =
         start_with_startup_line(dir.path(), &BASH, &["bash", "-i"], &[], "");
     wrapped.wait_for_screen("the startup file to run inside the wrapper", |s| {
-        s.contents().contains("rc:/dev/pts/")
+        startup_markers(&s.contents()).len() == 2
     });
     wrapped.type_keys(b"export OUTER=$SSH_AUTH_SOCK; bash -i < /dev/tty\r");
     wrapped.wait_for_screen("the inner shell's startup file to run", |s| {
-        s.contents().matches("rc:/dev/pts/").count() == 2
+        startup_markers(&s.contents()).len() == 3
     });
     wrapped.type_keys(b"[ \"$SSH_AUTH_SOCK\" = \"$OUTER\" ] && echo \"socket:same.\"; exit\r");
     wrapped.wait_for_screen("the inner shell to answer", |s| {
@@ -214,22 +218,97 @@ fn the_startup_line_leaves_a_shell_reading_the_wrapped_terminal_as_dev_tty() {
     wrapped.wait_for_exit();
 }
 
-/// A terminal (a tmux pane, say) can inherit `SSHURE_WRAPPED_TTY` and
-/// `SSHURE_WRAPPER_PID` from a wrapper that has ended, and be given that
-/// wrapper's pty number again: the startup line still wraps it.
+/// A shell can inherit `SSHURE_WRAPPER_PID` from a wrapper that did not
+/// start it: in a tmux pane, whose server left the wrapper's process
+/// tree, while that wrapper runs or after it ended. The startup line
+/// still wraps it.
 #[test]
-fn the_startup_line_wraps_a_terminal_whose_wrapper_has_ended() {
+fn the_startup_line_wraps_a_shell_a_wrapper_named_did_not_start() {
     let mut ended = std::process::Command::new("true").spawn().unwrap();
     ended.wait().unwrap();
-    let ended_pid = ended.id().to_string();
-    for (setup, shell) in [(&BASH, ["bash", "-i"]), (&FISH, ["fish", "-i"])] {
-        the_startup_line_wraps_once(
-            setup,
-            &shell,
-            &[(WRAPPER_PID_VARIABLE, ended_pid.clone().into())],
-            &setup.left_by_an_ended_wrapper.replace("{pid}", &ended_pid),
-        );
+    // A running process that is not among the shell's parents, ended
+    // when the test ends, passed or not.
+    struct Running(std::process::Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
+    let running = Running(
+        std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap(),
+    );
+    for wrapper in [ended.id(), running.0.id()] {
+        for (setup, shell) in [(&BASH, ["bash", "-i"]), (&FISH, ["fish", "-i"])] {
+            the_startup_line_wraps_once(
+                setup,
+                &shell,
+                &[(WRAPPER_PID_VARIABLE, wrapper.to_string().into())],
+            );
+        }
+    }
+}
+
+/// A program that runs the shell on a pty of its own, started from the
+/// shell's interactive startup when the shell is not on its pty yet (as
+/// Lig does, from `.zshrc`), here util-linux `script`. sshure's line, run
+/// before it from `.zshenv`, wraps the first shell, and the program
+/// starts once inside the wrapper; the shell it starts is on another
+/// terminal, but the wrapper started it, so it is left as it is. Each
+/// would otherwise start the other again without end.
+#[test]
+fn the_startup_line_leaves_a_shell_a_pty_program_inside_the_wrapper_started() {
+    const ZSHENV: ShellSetup = ShellSetup {
+        startup_file: ".zshenv",
+        ..ZSH
+    };
+    let dir = tempfile::tempdir().unwrap();
+    // By its path: zsh may read a system startup file that sets PATH.
+    let zsh = program_on_path("zsh");
+    std::fs::write(
+        dir.path().join(".zshrc"),
+        format!(
+            "if [[ -o interactive && \"$MADE_UP_PTY\" != \"$TTY\" ]]; then\n  \
+               exec script -qfec 'export MADE_UP_PTY=\"$(tty)\"; exec {zsh} -i' /dev/null\n\
+             fi\n",
+            zsh = zsh.display()
+        ),
+    )
+    .unwrap();
+    // `script` runs its command with `$SHELL`, or else the user's login
+    // shell (util-linux 2.42.4 `lib/default_shell.c`,
+    // `ul_default_shell`); a zsh would read `.zshenv` once more.
+    let sh = program_on_path("sh");
+    let (mut wrapped, _agent) = start_with_startup_line(
+        dir.path(),
+        &ZSHENV,
+        &["zsh", "-i"],
+        &[("SHELL", sh.into_os_string())],
+        "",
+    );
+    wrapped.type_keys(with_marks("echo \"in:${wrapper}:$MADE_UP_PTY.\"\r").as_bytes());
+    // The command as typed names the variables; its output, a pty.
+    wrapped.wait_for_screen("the shell inside the pty program to run a command", |s| {
+        s.contents().contains(":/dev/pts/")
+    });
+    let contents = wrapped.contents();
+    // Outside the wrapper, inside it, and inside the program.
+    let [outside, inside, in_program] = startup_markers(&contents)[..] else {
+        panic!("{contents}")
+    };
+    assert!(
+        outside.is_empty() && !inside.is_empty() && in_program == inside,
+        "{contents}"
+    );
+    assert!(
+        contents.contains(&format!("in:{inside}:/dev/pts/")),
+        "{contents}"
+    );
+    wrapped.type_keys(b"exit\r");
+    wrapped.wait_for_exit();
 }
 
 /// A terminal whose `TERM` is `dumb` cannot show a prompt: the wrapper
@@ -331,7 +410,7 @@ fn the_startup_line_on_a_terminal_sshure_cannot_wrap_runs_the_shell_once_more() 
         "",
     );
     wrapped.wait_for_screen("the shell to run again unwrapped", |s| {
-        s.contents().contains("without prompts") && s.contents().contains("rc:/dev/pts/")
+        s.contents().contains("without prompts") && startup_markers(&s.contents()).len() == 2
     });
     wrapped.type_keys(b"echo \"sock=${SSH_AUTH_SOCK-unset}.\"\r");
     wrapped.wait_for_screen("the shell to answer", |s| {
@@ -349,10 +428,7 @@ fn the_startup_line_on_a_terminal_sshure_cannot_wrap_runs_the_shell_once_more() 
 fn the_startup_line_leaves_a_shell_whose_program_is_gone_alone() {
     for (setup, name) in [(&BASH, "bash"), (&FISH, "fish")] {
         let dir = tempfile::tempdir().unwrap();
-        let installed = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-            .map(|dir| dir.join(name))
-            .find(|path| path.is_file())
-            .unwrap();
+        let installed = program_on_path(name);
         let program = dir.path().join(format!("made-up-{name}"));
         std::fs::copy(installed, &program).unwrap();
         let (mut wrapped, _agent) = start_with_startup_line(
@@ -383,9 +459,12 @@ fn the_startup_line_leaves_a_shell_given_a_command_alone() {
     for (setup, shell) in [
         (
             &BASH,
-            ["bash", "-ic", &with_marks("echo \"ran:${{tty}-}.\"")],
+            ["bash", "-ic", &with_marks("echo \"ran:${{wrapper}-}.\"")],
         ),
-        (&FISH, ["fish", "-ic", &with_marks("echo \"ran:${tty}.\"")]),
+        (
+            &FISH,
+            ["fish", "-ic", &with_marks("echo \"ran:${wrapper}.\"")],
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (mut wrapped, _agent) = start_with_startup_line(dir.path(), setup, &shell, &[], "");

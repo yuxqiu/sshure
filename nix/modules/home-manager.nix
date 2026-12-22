@@ -64,11 +64,12 @@ in
     shellHook = lib.mkEnableOption ''
       starting interactive bash, zsh and fish shells inside `sshure wrap`,
       so every terminal (and tmux pane) shows the prompts without setting
-      its command. A shell whose terminal is wrapped already, or that was
-      started with a command or an rcfile, is left as it is. It goes into
-      the startup files of the shells Home Manager manages
-      (`programs.bash`, `programs.zsh`, `programs.fish`); a shell set up
-      outside Home Manager runs `sshure shell-init` itself (docs/manual-setup.md)'';
+      its command. A shell a running `sshure wrap` started already (even on
+      a pty of its own), or that was started with a command or an rcfile,
+      is left as it is. It goes into the startup files of the shells Home
+      Manager manages (`programs.bash`, `programs.zsh`, `programs.fish`); a
+      shell set up outside Home Manager runs `sshure shell-init` itself
+      (docs/manual-setup.md)'';
 
     askpass = lib.mkOption {
       type = lib.types.nullOr lib.types.str;

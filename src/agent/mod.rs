@@ -39,6 +39,7 @@ use signal_hook::iterator::Signals;
 
 use crate::agent_protocol;
 use crate::poll::Awaited;
+use crate::proc::{self, Ancestry, StartedBy};
 use crate::shown_text::sanitize;
 use crate::socket_dir::SocketDir;
 use crate::terminal_protocol::{self, Action, ConfirmRequest, HostKey, KeyIdentity, Verdict};
@@ -67,18 +68,18 @@ impl ClientSocket {
         matches!(self, ClientSocket::Agent)
     }
 
-    /// The terminal that asks a client with `ancestry` (`caller::ancestry`)
+    /// The terminal that asks a client with `ancestry` (`proc::ancestry`)
     /// that came to this socket, or why none does: a terminal asks only
-    /// clients its wrapper started.
-    fn asking_terminal(&self, ancestry: &[u32]) -> Result<&terminal::Terminal, NoTerminal> {
+    /// clients its wrapper started. A client whose walk left parents out
+    /// without finding the wrapper counts as not started by it: its request
+    /// goes to the askpass.
+    fn asking_terminal(&self, ancestry: &Ancestry) -> Result<&terminal::Terminal, NoTerminal> {
         match self {
             ClientSocket::Agent => Err(NoTerminal::AgentSocket),
-            ClientSocket::Terminal(terminal)
-                if caller::started_by(ancestry, terminal.wrapper_pid) =>
-            {
-                Ok(terminal)
-            }
-            ClientSocket::Terminal(_) => Err(NoTerminal::NotStartedByWrapper),
+            ClientSocket::Terminal(terminal) => match ancestry.started_by(terminal.wrapper_pid) {
+                StartedBy::Wrapper => Ok(terminal),
+                StartedBy::Other | StartedBy::CannotTell => Err(NoTerminal::NotStartedByWrapper),
+            },
         }
     }
 }
@@ -433,13 +434,13 @@ fn ask(
     action: Action<KeyIdentity>,
 ) -> Result<Awaited<Verdict>, String> {
     let ancestry =
-        caller::ancestry(caller.pid).map_err(|e| format!("reading the caller's ancestry: {e}"))?;
+        proc::ancestry(caller.pid).map_err(|e| format!("reading the caller's ancestry: {e}"))?;
     // The request as `wrapper` (the asking terminal's, if any) shows it,
     // built before a stream is opened, since the wrapper waits only
     // briefly for a request once it has the stream (`terminal_protocol`'s
     // REQUEST_TRANSFER_TIMEOUT), and reading command lines can take longer.
     let request_for = |wrapper: Option<u32>| -> Result<_, String> {
-        let requested_by = caller::shown_chain(&ancestry, wrapper)
+        let requested_by = caller::shown_chain(&ancestry.pids, wrapper)
             .into_iter()
             .map(caller::command_line)
             .collect::<Result<Vec<_>, _>>()
@@ -498,19 +499,23 @@ mod tests {
 
     #[test]
     fn a_terminal_asks_only_the_clients_its_wrapper_started() {
+        use crate::proc::{WalkEnd, tests::walk_that_stopped as walked};
         let terminal = ClientSocket::Terminal(Arc::new(made_up_terminal(30)));
         assert!(matches!(
-            ClientSocket::Agent.asking_terminal(&[40, 30, 1]),
+            ClientSocket::Agent.asking_terminal(&walked(&[40, 30, 1], WalkEnd::Top)),
             Err(NoTerminal::AgentSocket)
         ));
         assert!(matches!(
-            terminal.asking_terminal(&[40, 30, 1]),
+            terminal.asking_terminal(&walked(&[40, 30, 1], WalkEnd::Top)),
             Ok(asking) if asking.wrapper_pid == 30
         ));
-        assert!(matches!(
-            terminal.asking_terminal(&[40, 20, 1]),
-            Err(NoTerminal::NotStartedByWrapper)
-        ));
+        // Not among its parents, or not among those `/proc` showed.
+        for end in [WalkEnd::Top, WalkEnd::Unread] {
+            assert!(matches!(
+                terminal.asking_terminal(&walked(&[40, 20], end)),
+                Err(NoTerminal::NotStartedByWrapper)
+            ));
+        }
     }
 
     #[test]

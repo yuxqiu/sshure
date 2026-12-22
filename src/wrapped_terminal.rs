@@ -1,6 +1,6 @@
-//! The marks `sshure wrap` gives its program, which tell `sshure
-//! shell-init` that the shell's terminal is wrapped already, the one a
-//! person sets to keep shells from being wrapped, and the terminal facts
+//! The mark `sshure wrap` gives its program, which tells `sshure
+//! shell-init` which wrapper may have started the shell already, the one
+//! a person sets to keep shells from being wrapped, and the terminal facts
 //! both read: which terminal a descriptor is, and whether it can show a
 //! prompt.
 
@@ -9,17 +9,12 @@ use std::path::Path;
 
 use rustix::fs::{Mode, OFlags};
 
-/// The variable that tells the program which terminal the wrapper runs it
-/// on (the pty's path, as `tty` prints it), so a shell can tell whether its
-/// own terminal is wrapped already (`sshure shell-init`): inside tmux, a pane is a
-/// terminal of its own, though it inherits the variable.
-pub const WRAPPED_TTY_VARIABLE: &str = "SSHURE_WRAPPED_TTY";
-
-/// The variable that names the wrapper's process alongside
-/// `WRAPPED_TTY_VARIABLE`: the terminal counts as wrapped only while that
-/// process runs. A pty's number is given out again once it is free, so a
-/// tmux pane that inherited the variables from a terminal since closed can
-/// get the same path.
+/// The variable that names the wrapper's process to the program it runs,
+/// so `sshure shell-init` can leave a shell that wrapper started
+/// (`proc::Ancestry::started_by`). Its descendants inherit it, and so do
+/// programs that leave its process tree (a tmux server, whose panes are
+/// terminals of their own): a shell is left as it is only when the wrapper
+/// is among its parents.
 pub const WRAPPER_PID_VARIABLE: &str = "SSHURE_WRAPPER_PID";
 
 /// The variable that, set and not empty, keeps `sshure shell-init` from
@@ -53,18 +48,15 @@ pub(crate) fn draws_prompts(term: Option<&std::ffi::OsStr>) -> bool {
     term.is_some_and(|term| !term.is_empty() && term != "dumb")
 }
 
-/// The device number of the terminal this process's environment names
-/// as wrapped (`WRAPPED_TTY_VARIABLE`), while the wrapper it names
-/// (`WRAPPER_PID_VARIABLE`) still runs.
-pub(crate) fn wrapped_terminal_here() -> Option<u64> {
-    let running = std::env::var(WRAPPER_PID_VARIABLE)
+/// The process of the wrapper this process's environment names
+/// (`WRAPPER_PID_VARIABLE`), while it still runs. A wrapper among a
+/// shell's parents runs anyway; the check keeps one that has ended from
+/// making a walk that left parents out `StartedBy::CannotTell`.
+pub(crate) fn running_wrapper_here() -> Option<u32> {
+    std::env::var(WRAPPER_PID_VARIABLE)
         .ok()
         .and_then(|pid| pid.parse::<u32>().ok())
-        .is_some_and(|pid| Path::new(&format!("/proc/{pid}")).is_dir());
-    if !running {
-        return None;
-    }
-    std::env::var_os(WRAPPED_TTY_VARIABLE).and_then(|tty| terminal_device_at(Path::new(&tty)))
+        .filter(|pid| Path::new(&format!("/proc/{pid}")).is_dir())
 }
 
 /// The device number of the terminal at `path` (a process's open file
