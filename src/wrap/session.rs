@@ -21,6 +21,7 @@ use super::keys::{Answer, PASTE_END, PromptDrawn, TerminalInput};
 use super::prompt::{self, PromptLine, ScreenTooSmall};
 use super::replies::{DueReplies, Prompts};
 use super::screen::{PromptScreen, release_from_program, screen_model};
+use super::terminal::TerminalSize;
 use super::whole_sequences::WholeSequences;
 use crate::terminal_protocol::{ShownRequest, Verdict};
 
@@ -37,6 +38,8 @@ pub enum Effect<C> {
     ToProgram(Vec<u8>),
     /// The held output chunk is consumed; let the reader read the next one.
     ResumeOutput,
+    /// Give the program's pty this size.
+    ResizeProgram(TerminalSize),
     /// Answer the request this reply handle belongs to.
     Reply(C, Verdict),
 }
@@ -63,6 +66,12 @@ pub struct Session<C> {
     replies: DueReplies,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one value per wrapper, kept for its whole run: the bytes \
+              `Passing` leaves unused cost nothing, and boxing would \
+              allocate for every prompt"
+)]
 enum PromptState<C> {
     /// No prompt: output and typed keys pass through.
     Passing,
@@ -86,6 +95,14 @@ struct Paused<C> {
     waiting: VecDeque<OpenRequest<C>>,
     /// Program output that arrived during the prompt, not yet acknowledged.
     held_output: Option<Vec<u8>>,
+    /// The terminal's latest size, if it changed during the prompt: the
+    /// program gets it when it is let go. A program may ask the terminal
+    /// something when its size changes (Lig asks where the cursor went and
+    /// waits 200 ms for the answer, Lig fca2eb7 `src/session.rs`,
+    /// `CURSOR_REPORT_WAIT`); asked while its output is held, the question
+    /// would reach the terminal only after the prompt, and the late answer
+    /// would reach whatever reads the pty then as typed text.
+    resized: Option<TerminalSize>,
 }
 
 impl<C> Paused<C> {
@@ -94,6 +111,7 @@ impl<C> Paused<C> {
         Paused {
             waiting: VecDeque::from([open]),
             held_output: None,
+            resized: None,
         }
     }
 }
@@ -222,16 +240,18 @@ impl<C> Session<C> {
         self.take_down(prompting.screen, prompting.paused)
     }
 
-    /// The outer terminal changed size (the I/O layer resizes the pty).
-    pub fn resize(&mut self, rows: NonZeroU16, cols: NonZeroU16) -> Vec<Effect<C>> {
+    /// The outer terminal changed size. The program gets the new size at
+    /// once, or with a prompt up when it is let go (`Paused::resized`).
+    pub fn resize(&mut self, size: TerminalSize) -> Vec<Effect<C>> {
         // The model answers no size queries (`screen_model`), so it needs no
         // cell size in pixels.
         self.model
-            .resize(cols.get(), rows.get(), 0, 0)
+            .resize(size.cols.get(), size.rows.get(), 0, 0)
             .expect("libghostty-vt resizes the model");
         let Some(mut prompting) = self.take_prompting() else {
-            return Vec::new();
+            return vec![Effect::ResizeProgram(size)];
         };
+        prompting.paused.resized = Some(size);
         // Paint over the old drawing, then lay the request out again for the
         // new size.
         prompting.paused.waiting.push_front(prompting.shown);
@@ -305,14 +325,19 @@ impl<C> Session<C> {
 
     /// Shows the first request `paused` holds: its prompt, or the notice in
     /// its place when the screen is too small. If none is left, the program
-    /// is let go: the output held meanwhile is shown and acknowledged.
+    /// is let go: it gets the size the terminal changed to meanwhile, and
+    /// the output held meanwhile is shown and acknowledged.
     fn show_next(&mut self, mut paused: Paused<C>) -> Vec<Effect<C>> {
         let Some(open) = paused.waiting.pop_front() else {
-            let Some(held) = paused.held_output else {
-                return Vec::new();
-            };
-            let mut effects = self.show(&held);
-            effects.push(Effect::ResumeOutput);
+            let mut effects: Vec<_> = paused
+                .resized
+                .map(Effect::ResizeProgram)
+                .into_iter()
+                .collect();
+            if let Some(held) = paused.held_output {
+                effects.extend(self.show(&held));
+                effects.push(Effect::ResumeOutput);
+            }
             return effects;
         };
         let lines = self.layout(&open.request).unwrap_or_else(prompt::notice);
@@ -349,6 +374,7 @@ mod tests {
     use crate::terminal_protocol::tests::made_up_request;
     use crate::wrap::keys::tests::{DRAWN_REPLY, START_REPLIES};
     use crate::wrap::screen::tests::{OBSERVED_EXTRAS, formatted};
+    use crate::wrap::terminal::tests::made_up_size;
 
     fn size(rows: u16, cols: u16) -> (NonZeroU16, NonZeroU16) {
         (
@@ -458,8 +484,7 @@ mod tests {
         term.apply(&s.request(1, demo_request("demo-key"), 1));
         assert!(term.contents().contains("[y] Allow"));
         assert!(!term.contents().contains("earlier"));
-        let (rows, cols) = size(24, 80);
-        term.apply(&s.resize(rows, cols));
+        term.apply(&s.resize(made_up_size(24, 80)));
         seen(&mut s);
         seen(&mut s);
         term.apply(&s.typed(b"y".to_vec()));
@@ -730,8 +755,7 @@ mod tests {
         seen(&mut s);
         // A resize redraws the prompt in the middle of a paste.
         assert_eq!(s.typed(b"\x1b[200~pasted".to_vec()), []);
-        let (rows, cols) = size(30, 90);
-        s.resize(rows, cols);
+        s.resize(made_up_size(30, 90));
         seen(&mut s);
         assert_eq!(s.typed(b"y\x1b[201~".to_vec()), []);
         // The first client goes away in the middle of another paste; the
@@ -819,8 +843,7 @@ mod tests {
         seen(&mut s);
         // `y` cannot allow what is not shown, and goes nowhere.
         assert_eq!(s.typed(b"y".to_vec()), []);
-        let (rows, cols) = size(24, 80);
-        term.apply(&s.resize(rows, cols));
+        term.apply(&s.resize(made_up_size(24, 80)));
         assert!(term.contents().contains("[y] Allow"));
         seen(&mut s);
         assert!(
@@ -838,13 +861,46 @@ mod tests {
         assert_eq!(refusal(&effects, 7), Some("refused at the prompt"));
     }
 
+    /// The sizes the program's pty is given.
+    fn program_sizes(effects: &[Effect]) -> Vec<TerminalSize> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::ResizeProgram(size) => Some(size.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_program_gets_a_size_from_during_prompts_when_it_is_let_go() {
+        let mut s = session(24, 80);
+        assert_eq!(
+            program_sizes(&s.resize(made_up_size(25, 80))),
+            [made_up_size(25, 80)]
+        );
+        s.request(1, demo_request("first"), 1);
+        s.request(2, demo_request("second"), 2);
+        seen(&mut s);
+        assert_eq!(program_sizes(&s.resize(made_up_size(30, 90))), []);
+        assert_eq!(program_sizes(&s.resize(made_up_size(28, 100))), []);
+        seen(&mut s);
+        seen(&mut s);
+        // The next prompt keeps the program paused, and the size waits.
+        assert_eq!(program_sizes(&s.typed(b"y".to_vec())), []);
+        seen(&mut s);
+        assert_eq!(
+            program_sizes(&s.typed(b"n".to_vec())),
+            [made_up_size(28, 100)]
+        );
+    }
+
     #[test]
     fn a_resize_that_makes_the_prompt_unfit_keeps_the_program_paused() {
         let mut s = session(24, 80);
         s.request(1, demo_request("m"), 1);
         assert_eq!(s.program_output(b"held".to_vec()), []);
-        let (rows, cols) = size(3, 80);
-        let effects = s.resize(rows, cols);
+        let effects = s.resize(made_up_size(3, 80));
         assert!(refusal(&effects, 1).is_none());
         assert!(!effects.contains(&Effect::ResumeOutput));
     }

@@ -1612,3 +1612,21 @@
   `openbsd-compat/setproctitle.c`); wording in DECISIONS, HANDOFF and
   this log that described one person's setup is now stated generally;
   made-up paths in tests.
+
+## 2026-12-22 07:27 UTC
+
+- 0.1.2 was folded into two commits and pushed (63d50fe).
+- In a terminal whose size changed while a prompt was up, git's line
+  showed `^[[22;1R` and zsh's `;1R`. Lig asks the terminal where its
+  cursor went after a resize and waits 200 ms (Lig fca2eb7,
+  `CURSOR_REPORT_WAIT`); sshure resized the pty at once but held Lig's
+  question until the answer, so the reply came late and Lig passed it
+  to the shell as keys.
+- A resize during a prompt now reaches the program only once it is let
+  go. A unit test and a by-hand end-to-end check (a `WINCH` trap
+  recording `stty size`: nothing during the prompt, `30 100` after `y`)
+  fail with the resize delivered at once and pass with the change.
+- Considered and not changed: replies to the program's own queries
+  that arrive during a prompt stay dropped (passed on late, they would
+  cause the same bug in Lig); focus changes during a prompt are not
+  replayed.

@@ -1639,7 +1639,7 @@ Decided: 2026-12-20; last changed: 2026-12-21.
 
 ## The program pauses while a prompt is up
 
-Decided: 2026-12-20; last changed: 2026-12-21.
+Decided: 2026-12-20; last changed: 2026-12-22.
 
 **What**
 - While a prompt (or the too-small notice) is up, the wrapper stops
@@ -1648,6 +1648,11 @@ Decided: 2026-12-20; last changed: 2026-12-21.
   kernel's pty buffer is full the program blocks in `write`. After the
   answer the wrapper takes the prompt down, then passes the held output
   on.
+- A resize during a prompt reaches the program only when it is let go:
+  the model and the prompt take the new size at once, and the program's
+  pty gets the latest size after the last answer
+  (`Paused::resized`, `Effect::ResizeProgram`). Several resizes during
+  one prompt give the program the last size only.
 - The session's prompt state is one enum (`PromptState`): requests can
   wait, and output can be held, only while a prompt is up.
 
@@ -1659,9 +1664,23 @@ Decided: 2026-12-20; last changed: 2026-12-21.
   changes none of that state: it uses absolute moves and no line reaches
   the last column, so the terminal never wraps or scrolls (where the
   terminal draws East Asian Ambiguous characters one column wide).
+- A program may ask the terminal something when its size changes, and
+  give up if no answer comes soon. Asked during a prompt, the question
+  waits in the held output, and its answer comes after the program gave
+  up, to whatever reads the pty then. Lig fca2eb7 asks where the cursor
+  went after a resize (`src/session.rs`, `on_resize`), waits
+  `CURSOR_REPORT_WAIT` (200 ms), and passes a later answer on to the
+  shell as keys (`feed` with `Reports::None`). In a terminal whose size
+  changed while the prompt was up (a phone's keyboard opening to type
+  `y`), git's line showed `^[[22;1R` and zsh's `;1R`. With the program
+  paused nothing but a resize makes it write: it gets no keys.
 
 **Rejected**
 - Feeding the model during the prompt and repainting from it (above).
+- Answering the program's cursor-position query from the model during
+  the prompt: the model would answer queries, which only the terminal
+  does (`screen::screen_model`), and only at a position the held output
+  has not moved yet.
 - Keeping the raw output in memory during the prompt and replaying it
   after a repaint of the pre-prompt screen: exact, but memory grows for
   as long as the prompt waits for a person.
@@ -3011,7 +3030,7 @@ Decided: 2026-12-20; last changed: 2026-12-22.
   `Phase` is `Serving | Ending { reason }`. The prompt's layout is not
   kept: `Session::layout` lays the request out at the model's size when
   needed, as every resize redraws the prompt. A prompt's paused state is
-  one `Paused { waiting, held_output }`. The queries and due replies are
+  one `Paused { waiting, held_output, resized }`. The queries and due replies are
   `wrap/replies.rs`; key routing is `wrap/keys.rs`, and cutting a read
   into pieces `wrap/keys/pieces.rs`; where a program's
   requests go is `wrap/program_agent.rs`. The crate has four `unsafe`

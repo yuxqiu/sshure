@@ -7,6 +7,7 @@ use anyhow::Context;
 use portable_pty::PtySize;
 use rustix::termios::{self, OptionalActions, Termios};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TerminalSize {
     pub(super) rows: NonZeroU16,
     pub(super) cols: NonZeroU16,
@@ -74,5 +75,20 @@ impl<'fd> RawMode<'fd> {
 impl Drop for RawMode<'_> {
     fn drop(&mut self) {
         let _ = termios::tcsetattr(self.fd, OptionalActions::Now, &self.saved);
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    /// A terminal of `rows` x `cols` cells, with no size in pixels.
+    pub(in crate::wrap) fn made_up_size(rows: u16, cols: u16) -> TerminalSize {
+        TerminalSize {
+            rows: NonZeroU16::new(rows).unwrap(),
+            cols: NonZeroU16::new(cols).unwrap(),
+            pixel_width: 0,
+            pixel_height: 0,
+        }
     }
 }

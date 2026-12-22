@@ -327,13 +327,13 @@ fn serve_program(wrapped: Wrapped) -> anyhow::Result<ExitCode> {
     // Only the program may hold the pty's other end, so that reading it
     // ends when the program exits.
     drop(pty.slave);
-    let pty_master = pty.master;
     let program_exit = wait_for_program(child, exit_pipe);
     let output_ack = read_program_output(program_output, program_exit.exited, events.clone());
     let mut io = Io {
         stdout: std::io::stdout().lock(),
         to_program: write_to_program(program_input),
         output_ack,
+        program_pty: pty.master,
     };
     read_terminal(events.clone());
     // Prompts go up only in a terminal registered with the agent.
@@ -346,7 +346,7 @@ fn serve_program(wrapped: Wrapped) -> anyhow::Result<ExitCode> {
     };
     let (mut session, start) = Session::start(size.rows, size.cols, prompts);
     io.carry_out(start)?;
-    let ended = serve(&mut session, &mut io, &event_rx, &*pty_master).unwrap_or_else(Ended::Failed);
+    let ended = serve(&mut session, &mut io, &event_rx).unwrap_or_else(Ended::Failed);
     // Every way out refuses what is still open, with the reason, and leaves
     // the screen as the program drew it.
     let reason = ended.refusal_reason();
@@ -472,18 +472,13 @@ fn wait_for_due_replies(
 }
 
 /// Hands each event to the session and carries out what it returns, until
-/// the program or the terminal is gone. A resize reaches the pty before
-/// the session lays the screen out again.
+/// the program or the terminal is gone.
 fn serve(
     session: &mut Session<UnixStream>,
     io: &mut Io,
     events: &mpsc::Receiver<Event>,
-    master: &dyn MasterPty,
 ) -> anyhow::Result<Ended> {
     for event in events {
-        if let Event::Resized(size) = &event {
-            master.resize(size.pty())?;
-        }
         match handle(session, Phase::Serving, event) {
             ControlFlow::Continue(effects) => io.carry_out(effects)?,
             ControlFlow::Break(ended) => return Ok(ended),
@@ -526,7 +521,7 @@ fn handle(
             vec![Effect::Reply(stream, Verdict::Refuse(reason.to_owned()))]
         }
         (Event::ClientGone(id), Phase::Serving) => session.client_gone(id),
-        (Event::Resized(size), Phase::Serving) => session.resize(size.rows, size.cols),
+        (Event::Resized(size), Phase::Serving) => session.resize(size),
         // The program is gone: nothing else needs an answer.
         (
             Event::ProgramOutput(_) | Event::Resized(_) | Event::ClientGone(_),
@@ -540,6 +535,7 @@ struct Io {
     stdout: std::io::StdoutLock<'static>,
     to_program: mpsc::Sender<Vec<u8>>,
     output_ack: mpsc::Sender<()>,
+    program_pty: Box<dyn MasterPty + Send>,
 }
 
 impl Io {
@@ -572,6 +568,7 @@ impl Io {
             Effect::ResumeOutput => {
                 let _ = self.output_ack.send(());
             }
+            Effect::ResizeProgram(size) => self.program_pty.resize(size.pty())?,
             Effect::Reply(mut stream, verdict) => {
                 terminal_protocol::answer(&mut stream, &verdict);
             }
