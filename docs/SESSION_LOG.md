@@ -1717,3 +1717,48 @@
 - Checks: clippy, docs, the full suite and `nix flake check` pass.
 - Next (approved): a wrapper re-registers with a restarted agent and asks
   for its old socket path back.
+
+## 2026-12-22 14:59 UTC
+
+- An open terminal survives an agent restart: when its channel closes,
+  the wrapper waits on inotify changes in the socket directory and
+  registers with the next agent for the same socket path
+  (`Registration::SameSocket`); the agent takes only a free terminal
+  socket path in its own directory. Tests
+  `a_terminal_keeps_its_socket_when_the_agent_starts_again` (real agent
+  stopped with SIGTERM and started again) and
+  `a_terminal_gets_back_only_a_free_terminal_socket_of_the_agents_directory`;
+  each fails with its rule removed. The guide no longer says to reopen
+  terminals.
+- Checks: fmt, clippy, docs and the full suite pass; flake check passes (exit 0, "all checks passed!").
+
+## 2026-12-22, thermos review of the nushell and re-registration changes
+
+- Both reviewers found no security hole, race or busy loop.
+- Fixed: nushell output that cannot be written (non-UTF-8) falls back to
+  the socket line, or unsets it, instead of failing `config.nu`
+  (`a_socket_nushell_cannot_read_is_unset`); the inotify buffer leaves
+  room for rustix's alignment; `register_terminal` returns
+  `RegisteredTerminal { agent, channel, socket }` and takes its timeout
+  from the caller; the wrapper's request loop is one `for id in 0..`
+  loop with `ask_in_thread`; `register_again` returns its reason as an
+  error; `SetSocket(Option<PathBuf>)`; a stale doc comment and
+  `SocketDir: Clone`/`path` removed.
+- Owner's call: re-registration stays a quiet best effort
+  (`register_again` returns `Option`; DECISIONS "One socket per wrapped
+  terminal", item 6, with the rejected ways of saying so).
+- Home Manager wrote the nushell line through `extraConfig`, after the
+  parts it writes from `settings` and `configFile` (home-manager
+  `modules/programs/nushell.nix` at the pinned rev 3c830b3e, the
+  `config.nu` `mkMerge`), so those ran twice. The module now puts it at
+  the front of `config.nu` (`home.file.<configDir>/config.nu.text`,
+  `mkBefore`); a check asserts it precedes every part, and fails with
+  `mkAfter`. The "manages none of bash, zsh and fish" warning now counts
+  nushell too (it fired for a nushell-only home).
+- `nix` failed for a while mid-session (missing store libraries, "Too
+  many open files in system"); the owner restored the system.
+- Checks: fmt, clippy, docs and the full suite (215, 24, 6, 15, 22) pass.
+- The first flake check failed: the module declared the nushell
+  `config.nu` entry for homes without nushell (`mkIf` on its text); the
+  `mkIf` now wraps the whole `home.file` entry. The flake check passes
+  (exit 0, "all checks passed!").

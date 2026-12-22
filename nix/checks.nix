@@ -9,6 +9,9 @@
 let
   inherit (pkgs) lib;
   home = homeWith { };
+  # A home with nushell on, and `extra` added; and its config.nu.
+  nuHomeWith = extra: homeWith (lib.recursiveUpdate { programs.nushell.enable = true; } extra);
+  nuConfig = home: home.home.file."${home.programs.nushell.configDir}/config.nu".text;
   # Another agent that sets SSH_AUTH_SOCK fails the module's assertion with
   # sshure on, and passes with it off. Home Manager's `config` throws on a
   # failed assertion when any of it is read.
@@ -52,16 +55,37 @@ let
     # Only `shellHook` wraps, from the first startup file each shell reads.
     assert
       let
-        hooked = homeWith { services.sshure.shellHook = true; };
+        hooked = nuHomeWith { services.sshure.shellHook = true; };
         lines = shells: [
           shells.programs.bash.profileExtra
           shells.programs.zsh.envExtra
           shells.programs.fish.shellInit
-          shells.programs.nushell.extraConfig
+          (nuConfig shells)
         ];
       in
       lib.all (lib.hasInfix " --wrap ") (lines hooked ++ [ hooked.programs.bash.bashrcExtra ])
-      && !lib.any (lib.hasInfix " --wrap ") (lines home ++ [ home.programs.bash.bashrcExtra ]);
+      && !lib.any (lib.hasInfix " --wrap ") (lines (nuHomeWith { }) ++ [ home.programs.bash.bashrcExtra ]);
+    # nushell starts again inside the wrapper before the person's own
+    # config.nu runs.
+    assert
+      let
+        # Each part of config.nu Home Manager writes names "made-up".
+        before = lib.head (
+          lib.splitString "made-up" (
+            nuConfig (nuHomeWith {
+              services.sshure.shellHook = true;
+              programs.nushell = {
+                environmentVariables.MADE_UP = "made-up";
+                settings.made-up = true;
+                configFile.text = "print made-up";
+                extraConfig = "print made-up";
+                shellAliases.made-up = "ls";
+              };
+            })
+          )
+        );
+      in
+      lib.hasInfix " --wrap " before;
     assert home.warnings == [ ];
     assert lib.any (lib.hasPrefix "services.sshure.shellHook is on, but Home Manager manages none")
       (homeWith {
@@ -72,6 +96,7 @@ let
         services.sshure.shellHook = true;
         programs.zsh.enable = true;
       }).warnings == [ ];
+    assert (nuHomeWith { services.sshure.shellHook = true; }).warnings == [ ];
     home;
 in
 # Every check `nix flake check` and CI run, each described here once; other
@@ -213,7 +238,7 @@ in
         ];
         bashCode = pkgs.writeText "bash-profile" homeChecked.programs.bash.profileExtra;
         fishCode = pkgs.writeText "fish-shell-init" homeChecked.programs.fish.shellInit;
-        nuCode = pkgs.writeText "nushell-config.nu" homeChecked.programs.nushell.extraConfig;
+        nuCode = pkgs.writeText "nushell-config.nu" (nuConfig (nuHomeWith { }));
       }
       ''
         sh ${./check-session-socket.sh} "$bashCode" "$fishCode" "$nuCode"

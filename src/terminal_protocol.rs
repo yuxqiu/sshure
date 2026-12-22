@@ -10,6 +10,9 @@
 //!    sends the agent extension message `TERMINAL_EXTENSION`. The agent
 //!    replies with the path of a socket of the wrapper's own, which the
 //!    wrapper gives its program as `SSH_AUTH_SOCK` ([`register_terminal`]).
+//!    A wrapper whose agent ended registers again with the next one and
+//!    names that path ([`Registration::SameSocket`]), which its program
+//!    still uses; the agent listens there again.
 //! 2. The connection stays open as the wrapper's channel. For each request
 //!    from a client of that socket that the wrapper started (a descendant
 //!    of the wrapper's process; others are asked through the askpass), the
@@ -84,14 +87,51 @@ impl Verdict {
 /// sshure has none, so it uses the reserved `.invalid` (RFC 2606).
 pub(crate) const TERMINAL_EXTENSION: &str = "terminal@sshure.invalid";
 
-/// A wrapper's `TERMINAL_EXTENSION` message: the extension's name and
-/// nothing else.
-pub fn terminal_registration() -> Vec<u8> {
-    [
+/// What a wrapper asks the agent for when it registers its terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Registration {
+    /// A new socket, for a program about to start.
+    NewSocket,
+    /// The socket an agent that ended gave the terminal, which its program
+    /// still has as `SSH_AUTH_SOCK`.
+    SameSocket(PathBuf),
+}
+
+/// A wrapper's `TERMINAL_EXTENSION` message: the extension's name, then,
+/// for `Registration::SameSocket`, the socket's path.
+pub fn terminal_registration(registration: &Registration) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut message = [
         &[SSH_AGENTC_EXTENSION][..],
         &ssh_string(TERMINAL_EXTENSION.as_bytes()),
     ]
-    .concat()
+    .concat();
+    if let Registration::SameSocket(socket) = registration {
+        message.extend(ssh_string(socket.as_os_str().as_bytes()));
+    }
+    message
+}
+
+/// The registration `message` asks for, or `None` when it is not a
+/// `TERMINAL_EXTENSION` message in the form `terminal_registration`
+/// writes.
+pub(crate) fn read_registration(message: &[u8]) -> Option<Registration> {
+    use ssh_encoding::Decode;
+    use std::os::unix::ffi::OsStrExt;
+    let (&SSH_AGENTC_EXTENSION, mut contents) = message.split_first()? else {
+        return None;
+    };
+    let name = Vec::<u8>::decode(&mut contents).ok()?;
+    if name != TERMINAL_EXTENSION.as_bytes() {
+        return None;
+    }
+    if contents.is_empty() {
+        return Some(Registration::NewSocket);
+    }
+    let socket = Vec::<u8>::decode(&mut contents).ok()?;
+    contents
+        .is_empty()
+        .then(|| Registration::SameSocket(PathBuf::from(std::ffi::OsStr::from_bytes(&socket))))
 }
 
 /// The agent's reply to `TERMINAL_EXTENSION`: the extension's name, then
@@ -125,18 +165,32 @@ fn registered_socket(reply: &[u8]) -> Result<PathBuf, String> {
     Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&socket)))
 }
 
-/// How long registering with the agent may take (`register_terminal`).
+/// How long registering a new socket with the agent may take
+/// (`register_terminal`) while a person waits for the program to start.
 /// The agent replies right after binding a socket, so this bounds only an
 /// agent that is stopped or stuck; then the wrapper warns and goes on.
 /// The value is chosen, not measured: it only has to be far above a
 /// running agent's reply over a local socket, and short enough that a
 /// person opening a terminal is hardly kept waiting.
-const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(2);
+pub const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Asks the agent at `agent` for a socket for a wrapper's terminal: the
-/// wrapper's channel, and the socket to give its program as
-/// `SSH_AUTH_SOCK`.
-pub fn register_terminal(agent: &Path) -> anyhow::Result<(UnixStream, PathBuf)> {
+/// A wrapper's terminal registered with the agent at `agent`: the
+/// `channel` the agent sends its requests over, and the `socket` its
+/// program has as `SSH_AUTH_SOCK`.
+pub struct RegisteredTerminal {
+    pub agent: PathBuf,
+    pub channel: UnixStream,
+    pub socket: PathBuf,
+}
+
+/// Asks the agent at `agent` for a socket for a wrapper's terminal, as
+/// `registration` says, waiting at most `timeout` for its reply (`None`:
+/// no limit).
+pub fn register_terminal(
+    agent: &Path,
+    registration: &Registration,
+    timeout: Option<Duration>,
+) -> anyhow::Result<RegisteredTerminal> {
     let context = || {
         format!(
             "asking the sshure agent at {} for a socket",
@@ -144,23 +198,34 @@ pub fn register_terminal(agent: &Path) -> anyhow::Result<(UnixStream, PathBuf)> 
         )
     };
     let mut channel = UnixStream::connect(agent).with_context(context)?;
-    // The agent answers as soon as it has bound the terminal's socket; the
-    // bound only keeps a stopped agent from holding up the program's start.
-    // The channel then waits for requests with no time limit.
+    // The agent answers as soon as it has bound the terminal's socket. The
+    // channel then waits for requests with no time limit.
     channel
-        .set_read_timeout(Some(REGISTRATION_TIMEOUT))
-        .and_then(|()| channel.set_write_timeout(Some(REGISTRATION_TIMEOUT)))
+        .set_read_timeout(timeout)
+        .and_then(|()| channel.set_write_timeout(timeout))
         .with_context(context)?;
-    let reply =
-        agent_protocol::exchange(&mut channel, &terminal_registration()).with_context(context)?;
+    let reply = agent_protocol::exchange(&mut channel, &terminal_registration(registration))
+        .with_context(context)?;
     channel
         .set_read_timeout(None)
         .and_then(|()| channel.set_write_timeout(None))
         .with_context(context)?;
-    match registered_socket(&reply) {
-        Ok(socket) => Ok((channel, socket)),
-        Err(reason) => Err(anyhow::Error::msg(reason).context(context())),
+    let socket = registered_socket(&reply)
+        .map_err(|reason| anyhow::Error::msg(reason).context(context()))?;
+    if let Registration::SameSocket(asked) = registration {
+        anyhow::ensure!(
+            socket == *asked,
+            "{}: it gave {} rather than {}",
+            context(),
+            socket.display(),
+            asked.display()
+        );
     }
+    Ok(RegisteredTerminal {
+        agent: agent.to_owned(),
+        channel,
+        socket,
+    })
 }
 
 /// Sends `stream` over a wrapper's `channel`, as one byte with the stream
@@ -402,6 +467,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_registration_is_read_back_and_nothing_else_is_one() {
+        let again = Registration::SameSocket("/run/made-up/sshure/terminal-7-3.sock".into());
+        for registration in [Registration::NewSocket, again.clone()] {
+            assert_eq!(
+                read_registration(&terminal_registration(&registration)),
+                Some(registration)
+            );
+        }
+        let mut trailing = terminal_registration(&again);
+        trailing.push(0);
+        let other_extension = [
+            &[SSH_AGENTC_EXTENSION][..],
+            &ssh_string(b"session-bind@openssh.com"),
+        ]
+        .concat();
+        for message in [
+            trailing,
+            other_extension,
+            vec![SSH_AGENTC_EXTENSION],
+            Vec::new(),
+        ] {
+            assert_eq!(read_registration(&message), None, "{message:?}");
+        }
+    }
+
+    #[test]
     fn the_agent_answers_a_registration_with_the_terminal_socket() {
         let socket = &crate::socket_dir::SocketDir::in_runtime_dir(Path::new("/run/user/1000"))
             .terminal(4242, 7);
@@ -450,7 +541,9 @@ pub(crate) mod tests {
         // Listening, as a stopped agent's socket does, but never answering.
         let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let started = std::time::Instant::now();
-        assert!(register_terminal(&path).is_err());
+        assert!(
+            register_terminal(&path, &Registration::NewSocket, Some(REGISTRATION_TIMEOUT)).is_err()
+        );
         assert!(started.elapsed() >= REGISTRATION_TIMEOUT);
     }
 

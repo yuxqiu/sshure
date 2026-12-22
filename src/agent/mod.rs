@@ -277,8 +277,10 @@ fn serve(agent: &Arc<Agent>, mut client: UnixStream, socket: &ClientSocket) -> a
     };
     // A wrapper registers with its connection's first message; the backend
     // is not involved.
-    if socket.takes_registrations() && first == terminal_protocol::terminal_registration() {
-        return terminal::serve(agent, client, caller_pid);
+    if socket.takes_registrations()
+        && let Some(registration) = terminal_protocol::read_registration(&first)
+    {
+        return terminal::serve(agent, client, caller_pid, registration);
     }
     let mut backend = backend::connect(&agent.backend)?;
 

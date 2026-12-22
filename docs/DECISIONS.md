@@ -579,7 +579,7 @@ Decided: 2026-12-20; last changed: 2026-12-21.
 
 ## One socket per wrapped terminal
 
-Decided: 2026-12-21; last changed: 2026-12-21.
+Decided: 2026-12-21; last changed: 2026-12-22.
 
 **What**
 1. `sshure wrap` connects to the agent's own socket (not an inherited
@@ -612,6 +612,26 @@ Decided: 2026-12-21; last changed: 2026-12-21.
 5. The wrapper ending closes the channel; the agent then replaces the
    terminal's socket with a link to its own ("Which callers a terminal
    asks, and a closed terminal's socket").
+6. The agent ending (a restart, an upgrade) removes the terminal's
+   socket and closes the channel. The wrapper then waits for the next
+   agent and registers with it for the same path
+   (`Registration::SameSocket`, the path after the extension name),
+   which its program still has as `SSH_AUTH_SOCK`; the terminal asks
+   again. The agent takes such a path only when it is a terminal's
+   socket in its own directory (`is_terminal_socket`) that nothing live
+   listens on (`claim_socket_path`), and logs a refusal. The wrapper
+   waits on inotify(7) changes in the socket directory (create, mode,
+   rename), trying at once and after each change: the agent sets its
+   socket's mode after `UnixListener::bind` has listened (Rust 1.100.0
+   std `os/unix/net/listener.rs`: `bind`, then `listen`), so a change
+   comes when connecting can succeed. It registers again with no reply
+   timeout, since no person waits for it: an agent starting its backend
+   answers late. The keys are the new backend's: a restarted backend
+   holds none. It is a best effort and gives up without a word when the
+   directory cannot be watched or is removed: the terminal then stays as
+   the agent's end left it. Rejected: saying so on the terminal (the
+   line lands over the program's screen), in the system log (no one
+   looks there), or ending the wrapper (it closes the terminal).
 - `ClientSocket` (`Agent` or `Terminal(Arc<Terminal>)`) says, per
   client, which terminal may ask (`asking_terminal`) and whether it may
   register; the askpass is the agent's (`Agent.askpass`), for every
@@ -641,7 +661,13 @@ Decided: 2026-12-21; last changed: 2026-12-21.
   `tests/agent.rs` signs through real wrappers and through a made-up one
   registered with `register_terminal`;
   `a_terminal_registers_only_through_the_agents_own_socket` (fails with
-  `takes_registrations` always true). The lost request is tested with a
+  `takes_registrations` always true).
+  `a_terminal_keeps_its_socket_when_the_agent_starts_again` (a real
+  agent stopped with SIGTERM and started again; the same program signs
+  through the prompt after; fails without `register_again`);
+  `a_terminal_gets_back_only_a_free_terminal_socket_of_the_agents_directory`
+  (fails without the directory check); `terminal_protocol`'s
+  `a_registration_is_read_back_and_nothing_else_is_one`. The lost request is tested with a
   byte sent without its descriptor; the registration timeout with a
   socket that never answers.
 
@@ -2726,7 +2752,7 @@ Decided: 2026-12-21; last changed: 2026-12-21.
   SIGTERM to the main process only), installs the package, and writes the
   shells' startup lines as the first sshure line each shell runs (bash
   `.profile` and, with `shellHook`, `.bashrc`; zsh `envExtra`; fish
-  `shellInit`; nushell `extraConfig`), plus a `set-SSH_AUTH_SOCK` one-shot unit that
+  `shellInit`; nushell: the front of `config.nu`, ahead of the parts Home Manager writes from `settings`, `configFile` and `extraConfig`), plus a `set-SSH_AUTH_SOCK` one-shot unit that
   runs `dbus-update-activation-environment --systemd SSH_AUTH_SOCK`, so
   programs started by systemd or D-Bus get the socket; mirrored from
   home-manager `modules/misc/ssh-auth-sock.nix` (the flake's pinned
@@ -2734,7 +2760,7 @@ Decided: 2026-12-21; last changed: 2026-12-21.
 - Another module that enables `sshAuthSock` (`services.ssh-agent`,
   gpg-agent's SSH support, ssh-tpm-agent, yubikey-agent,
   proton-pass-agent) fails an assertion naming it. With `shellHook` on
-  and none of bash, zsh and fish managed (`programs.<shell>.enable`), the
+  and none of bash, zsh, fish and nushell managed (`programs.<shell>.enable`), the
   module warns (home-manager `modules/programs/bash.nix`,
   `zsh/default.nix`, `fish.nix` write init text only then).
 - With `askpass` set, the unit's `SSH_ASKPASS` is a script that reads

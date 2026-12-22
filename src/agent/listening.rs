@@ -184,6 +184,10 @@ impl ListeningSocket {
             path: path.to_owned(),
             removed_from: Some(Arc::clone(files)),
         };
+        // After `bind` has listened (`UnixListener::bind` calls `bind`, then
+        // `listen`, Rust 1.100.0 std `os/unix/net/listener.rs`): a
+        // wrapper waiting for an agent tries again on this change, and
+        // connecting then succeeds (`wrap::channel`, `register_again`).
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
             .with_context(|| format!("restricting {} to this user", path.display()))?;
         Ok(socket)

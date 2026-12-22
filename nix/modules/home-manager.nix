@@ -118,10 +118,15 @@ in
       # config.fish runs `shellInit` before `loginShellInit` and
       # `interactiveShellInit` (home-manager `modules/programs/fish.nix`).
       fish.shellInit = lib.mkBefore (init "fish" cfg.shellHook);
-      # config.nu, which nushell reads when it is interactive (nushell
-      # book, "Configuration"); home-manager `modules/programs/nushell.nix`
-      # writes `extraConfig` there.
-      nushell.extraConfig = lib.mkOrder 900 (init "nu" cfg.shellHook);
+    };
+    # config.nu, which nushell reads when it is interactive, after env.nu
+    # (nushell book, "Configuration"). Home Manager writes config.nu's text
+    # from parts in order: `environmentVariables`, completions,
+    # `settings`, `configFile`, `extraConfig`, aliases (home-manager
+    # `modules/programs/nushell.nix`), so the line goes before them all
+    # rather than into `extraConfig`.
+    home.file = lib.mkIf config.programs.nushell.enable {
+      "${config.programs.nushell.configDir}/config.nu".text = lib.mkBefore (init "nu" cfg.shellHook);
     };
     systemd.user.services.set-SSH_AUTH_SOCK = {
       Unit = {
@@ -154,14 +159,20 @@ in
     ];
     # Home Manager writes a shell's startup file only when it manages the
     # shell (home-manager `modules/programs/bash.nix`, `zsh/default.nix`,
-    # `fish.nix`: their config is under `mkIf cfg.enable`).
+    # `fish.nix`, `nushell.nix`: their config is under `mkIf cfg.enable`;
+    # this module's nushell line is too).
     warnings =
       lib.optional
         (
           cfg.shellHook
-          && !(config.programs.bash.enable || config.programs.zsh.enable || config.programs.fish.enable)
+          && !(
+            config.programs.bash.enable
+            || config.programs.zsh.enable
+            || config.programs.fish.enable
+            || config.programs.nushell.enable
+          )
         )
-        "services.sshure.shellHook is on, but Home Manager manages none of bash, zsh and fish (programs.<shell>.enable), so no shell starts the wrapper; enable yours, or run `sshure shell-init` from your own startup file.";
+        "services.sshure.shellHook is on, but Home Manager manages none of bash, zsh, fish and nushell (programs.<shell>.enable), so no shell starts the wrapper; enable yours, or run `sshure shell-init` from your own startup file.";
     home.packages = [ cfg.package ];
     systemd.user.services.sshure = {
       Unit.Description = "sshure SSH agent";

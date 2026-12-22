@@ -663,7 +663,9 @@ fn keys_typed_while_the_wrapper_registers_neither_echo_nor_signal() {
     channel.set_read_timeout(Some(common::DEADLINE)).unwrap();
     assert_eq!(
         agent_protocol::read(&mut channel).unwrap(),
-        Some(terminal_protocol::terminal_registration())
+        Some(terminal_protocol::terminal_registration(
+            &terminal_protocol::Registration::NewSocket
+        ))
     );
     // The wrapper waits for the answer: a Ctrl-C typed now must not stop
     // it, nor a key be echoed, while a notice still ends its lines.

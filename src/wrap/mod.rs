@@ -35,7 +35,7 @@ use rustix::termios;
 
 use crate::session_socket::SessionEnv;
 use crate::socket_dir::{NoSocketDir, SocketDir};
-use crate::terminal_protocol::{self, ShownRequest, Verdict};
+use crate::terminal_protocol::{self, RegisteredTerminal, ShownRequest, Verdict};
 use crate::wrapped_terminal::{WRAPPER_PID_VARIABLE, terminal_device};
 use channel::receive_requests;
 use program_agent::{ProgramAgent, agent_for_program};
@@ -163,10 +163,10 @@ struct Wrapped<'fd> {
     terminal: TerminalKind,
     /// Keeps the terminal raw until the wrapper ends.
     raw: RawMode<'fd>,
-    /// The terminal's channel to the agent, if it registered. The request
-    /// thread owns it, so it stays open until the wrapper ends or reading
-    /// it fails.
-    registration: Option<UnixStream>,
+    /// The terminal, if it registered with the agent. The request thread
+    /// owns its channel, so it stays open until the wrapper ends or reading
+    /// it fails, and registers again when the agent ends.
+    registered: Option<RegisteredTerminal>,
     events: mpsc::Sender<Event>,
     event_rx: mpsc::Receiver<Event>,
     pty: portable_pty::PtyPair,
@@ -261,8 +261,11 @@ fn wrap_terminal<'fd>(
     // Registered after the other checks that can fail before the program
     // starts, since such a failure runs the program unwrapped, which says
     // where its requests go too.
-    let (registration, auth_sock) = match agent_for_program(socket_dir) {
-        ProgramAgent::Terminal { channel, socket } => (Some(channel), socket),
+    let (registered, auth_sock) = match agent_for_program(socket_dir) {
+        ProgramAgent::Terminal(terminal) => {
+            let socket = terminal.socket.clone();
+            (Some(terminal), socket)
+        }
         ProgramAgent::SessionSocket(session_socket) => (None, session_socket.socket().to_owned()),
     };
     for (name, value) in program_env(Some(auth_sock.as_os_str()), std::process::id()) {
@@ -278,7 +281,7 @@ fn wrap_terminal<'fd>(
         size,
         terminal,
         raw,
-        registration,
+        registered,
         events,
         event_rx,
         pty,
@@ -307,7 +310,7 @@ fn serve_program(wrapped: Wrapped) -> anyhow::Result<ExitCode> {
         size,
         terminal,
         raw,
-        registration,
+        registered,
         events,
         event_rx,
         pty,
@@ -337,9 +340,9 @@ fn serve_program(wrapped: Wrapped) -> anyhow::Result<ExitCode> {
     };
     read_terminal(events.clone());
     // Prompts go up only in a terminal registered with the agent.
-    let prompts = match registration {
-        Some(channel) => {
-            thread::spawn(move || receive_requests(&channel, &events));
+    let prompts = match registered {
+        Some(registered) => {
+            thread::spawn(move || receive_requests(registered, &events));
             Prompts::Shown(terminal)
         }
         None => Prompts::Never,

@@ -8,7 +8,7 @@ use super::listening::{ListeningSocket, Until, serve_clients};
 use super::{Agent, ClientSocket};
 use crate::agent_protocol;
 use crate::poll::{self, Awaited};
-use crate::terminal_protocol::{self, ConfirmRequest, Verdict};
+use crate::terminal_protocol::{self, ConfirmRequest, Registration, Verdict};
 
 /// A wrapper whose terminal has a socket.
 pub struct Terminal {
@@ -20,21 +20,37 @@ pub struct Terminal {
 }
 
 /// Opens a socket for the terminal of the wrapper (process `wrapper_pid`)
-/// that sent `TERMINAL_EXTENSION` on `channel`, replies with its path, and
+/// that sent `TERMINAL_EXTENSION` on `channel`, at a new path or at the
+/// one `registration` names, replies with its path, and
 /// serves the clients that come to it until the wrapper closes the
 /// channel. Then the socket's path becomes a link to the agent's own
 /// socket, so a program the terminal started that outlives it is asked
 /// through the askpass. So is the next request of a client still
 /// connected (`Terminal::open_request`), and of one that connected as the
 /// channel closed, which is still served (`Until::NoneWaiting`).
-pub fn serve(agent: &Arc<Agent>, mut channel: UnixStream, wrapper_pid: u32) -> anyhow::Result<()> {
-    // Its name holds this agent's pid, so only an agent that had the same
-    // pid before could have left it.
-    let mut socket = ListeningSocket::bind(
-        &agent.sockets,
-        &agent.terminal_socket(),
-        "an earlier agent with this pid",
-    )?;
+pub fn serve(
+    agent: &Arc<Agent>,
+    mut channel: UnixStream,
+    wrapper_pid: u32,
+    registration: Registration,
+) -> anyhow::Result<()> {
+    let (path, likely_holder) = match registration {
+        // Its name holds this agent's pid, so only an agent that had the
+        // same pid before could have left it.
+        Registration::NewSocket => (agent.terminal_socket(), "an earlier agent with this pid"),
+        // An agent that ended removed it, or left it refusing connections
+        // when it was killed; a wrapper may only have it back as a
+        // terminal's socket in this agent's directory.
+        Registration::SameSocket(path) => {
+            anyhow::ensure!(
+                agent.socket_dir.is_terminal_socket(&path),
+                "the wrapper of process {wrapper_pid} asked for {}, which is not a terminal's socket in the agent's directory",
+                path.display()
+            );
+            (path, "another terminal's wrapper")
+        }
+    };
+    let mut socket = ListeningSocket::bind(&agent.sockets, &path, likely_holder)?;
     // Everything that can fail is done before the reply, which the wrapper
     // takes as the socket being ready.
     let terminal = Arc::new(Terminal {

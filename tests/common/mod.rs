@@ -440,7 +440,9 @@ impl StandInAgent {
         let reply = terminal_protocol::terminal_registered(&terminal_socket);
         let (sender, registered) = mpsc::channel();
         thread::spawn(move || {
-            let request = terminal_protocol::terminal_registration();
+            let request = terminal_protocol::terminal_registration(
+                &terminal_protocol::Registration::NewSocket,
+            );
             // Each channel stays open in the queue until the test ends.
             for channel in listener.incoming() {
                 let mut channel = channel.unwrap();

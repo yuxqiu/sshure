@@ -1,19 +1,19 @@
 # Handoff
 
-Last updated: 2026-12-22 14:49 UTC
+Last updated: 2026-12-22 16:13 UTC
 
 ## Current state
 
-- Not committed (owner's request, 2026-12-22): `sshure session-socket`
-  is removed; `sshure shell-init nu` prints a JSON record nushell's
-  startup code acts on, so nushell is wrapped like bash, zsh and fish
-  (`the_startup_line_wraps_nushell_once`). Tests, clippy and docs
-  and the flake check pass. DECISIONS, "Shell startup:
-  `sshure shell-init`", records why the wrap rule stays in
-  `shell-init` and `wrap` only checks that it can draw prompts.
-- Next, approved: after an agent restart, a wrapper registers with the
-  new agent and asks for its old socket path back, so an open terminal
-  keeps working (the guide still says to reopen terminals).
+- Committed since 0.1.4 (4d0cbe7): `sshure session-socket` is removed;
+  `sshure shell-init nu` prints a JSON record nushell's startup code
+  acts on, so nushell is wrapped like bash, zsh and fish. DECISIONS,
+  "Shell startup: `sshure shell-init`", records why the wrap rule stays
+  in `shell-init` and `wrap` only checks that it can draw prompts.
+- Not committed: after the agent stops and starts again, an open
+  terminal's wrapper registers with the new agent for the same socket
+  path (`Registration::SameSocket`), so the terminal keeps asking
+  (DECISIONS, "One socket per wrapped terminal", item 6). Tests,
+  clippy and docs pass; the flake check passes.
 - v0.1.0 to v0.1.4 are released. 0.1.4 shows text that does not read
   as itself as its escape
   (`\n`, `\u{1b}`, a backslash as `\\`) instead of `?` (DECISIONS,
@@ -109,8 +109,11 @@ Last updated: 2026-12-22 14:49 UTC
 
 ## Next actions
 
-1. Re-registration after an agent restart (approved; see Current
-   state), then release the CLI and nushell change (owner).
+1. Commit the re-registration with the thermos review fixes, then
+   release (owner). Release notes: terminals opened under 0.1.4 or
+   earlier still lose prompts on the upgrade to this version; only those
+   opened under it survive later restarts; with Home Manager, nushell
+   now starts the wrapper before the person's own `config.nu` runs.
    `docs/RUNBOOK.md` has the release commands.
 2. Owner, deciding: the items under **Open** in each DECISIONS subject.
    The state and API survey's proposals are all built ("Code

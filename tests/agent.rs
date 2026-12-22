@@ -212,8 +212,16 @@ fn a_wrapper_that_closes_without_an_answer_refuses_and_holds_up_no_one_else() {
     let agents = Agents::start(&[], &[]);
     agents.add_key_to_backend();
     // A made-up wrapper: this test process, the signer's parent.
-    let (channel, terminal_socket) =
-        terminal_protocol::register_terminal(&agents.agent_socket()).unwrap();
+    let terminal_protocol::RegisteredTerminal {
+        channel,
+        socket: terminal_socket,
+        ..
+    } = terminal_protocol::register_terminal(
+        &agents.agent_socket(),
+        &terminal_protocol::Registration::NewSocket,
+        Some(terminal_protocol::REGISTRATION_TIMEOUT),
+    )
+    .unwrap();
     let (requests, received) = mpsc::channel();
     let (close, closed) = mpsc::channel::<()>();
     thread::spawn(move || {
@@ -436,8 +444,16 @@ fn a_closed_terminals_socket_leads_to_the_askpass() {
     std::fs::write(askpass.path().join("askpass.answer"), "0").unwrap();
     let agents = Agents::start(&[], &[("SSH_ASKPASS", &script)]);
     agents.add_key_to_backend();
-    let (channel, terminal_socket) =
-        terminal_protocol::register_terminal(&agents.agent_socket()).unwrap();
+    let terminal_protocol::RegisteredTerminal {
+        channel,
+        socket: terminal_socket,
+        ..
+    } = terminal_protocol::register_terminal(
+        &agents.agent_socket(),
+        &terminal_protocol::Registration::NewSocket,
+        Some(terminal_protocol::REGISTRATION_TIMEOUT),
+    )
+    .unwrap();
     // A client of the terminal, served while the wrapper was there.
     let mut client = UnixStream::connect(&terminal_socket).unwrap();
     let listed = agent_exchange(&mut client, &[SSH2_AGENTC_REQUEST_IDENTITIES]);
@@ -483,8 +499,16 @@ fn a_client_connecting_as_its_terminal_closes_leads_to_the_askpass() {
     std::fs::write(askpass.path().join("askpass.answer"), "0").unwrap();
     let agents = Agents::start(&[], &[("SSH_ASKPASS", &script)]);
     agents.add_key_to_backend();
-    let (channel, terminal_socket) =
-        terminal_protocol::register_terminal(&agents.agent_socket()).unwrap();
+    let terminal_protocol::RegisteredTerminal {
+        channel,
+        socket: terminal_socket,
+        ..
+    } = terminal_protocol::register_terminal(
+        &agents.agent_socket(),
+        &terminal_protocol::Registration::NewSocket,
+        Some(terminal_protocol::REGISTRATION_TIMEOUT),
+    )
+    .unwrap();
     let signal = |name: &str| {
         let sent = Command::new("kill")
             .args([name, &agents.sshure.id().to_string()])
@@ -515,8 +539,16 @@ fn a_terminal_gets_each_argument_escaped_once() {
     agents.add_key_to_backend();
     // A made-up wrapper: this test process. It allows the request and
     // passes on who asked, as the wrapper reads it.
-    let (channel, terminal_socket) =
-        terminal_protocol::register_terminal(&agents.agent_socket()).unwrap();
+    let terminal_protocol::RegisteredTerminal {
+        channel,
+        socket: terminal_socket,
+        ..
+    } = terminal_protocol::register_terminal(
+        &agents.agent_socket(),
+        &terminal_protocol::Registration::NewSocket,
+        Some(terminal_protocol::REGISTRATION_TIMEOUT),
+    )
+    .unwrap();
     let (requests, received) = mpsc::channel();
     thread::spawn(move || {
         if let Ok(terminal_protocol::FromAgent::Request(mut stream)) =
@@ -546,8 +578,16 @@ fn a_terminal_asks_only_the_callers_its_wrapper_started() {
     agents.add_key_to_backend();
     // A made-up wrapper: this test process. It allows every request and
     // passes on who asked.
-    let (channel, terminal_socket) =
-        terminal_protocol::register_terminal(&agents.agent_socket()).unwrap();
+    let terminal_protocol::RegisteredTerminal {
+        channel,
+        socket: terminal_socket,
+        ..
+    } = terminal_protocol::register_terminal(
+        &agents.agent_socket(),
+        &terminal_protocol::Registration::NewSocket,
+        Some(terminal_protocol::REGISTRATION_TIMEOUT),
+    )
+    .unwrap();
     let (requests, received) = mpsc::channel();
     thread::spawn(move || {
         while let Ok(terminal_protocol::FromAgent::Request(mut stream)) =
@@ -615,17 +655,37 @@ fn a_terminal_registers_while_the_backend_is_down() {
     let mut agents = Agents::start(&[], &[]);
     agents.ssh_agent.kill().unwrap();
     agents.ssh_agent.wait().unwrap();
-    let (_channel, terminal_socket) =
-        terminal_protocol::register_terminal(&agents.agent_socket()).unwrap();
+    let terminal_protocol::RegisteredTerminal {
+        channel: _channel,
+        socket: terminal_socket,
+        ..
+    } = terminal_protocol::register_terminal(
+        &agents.agent_socket(),
+        &terminal_protocol::Registration::NewSocket,
+        Some(terminal_protocol::REGISTRATION_TIMEOUT),
+    )
+    .unwrap();
     assert!(terminal_socket.exists());
 }
 
 #[test]
 fn a_terminal_registers_only_through_the_agents_own_socket() {
     let agents = Agents::start(&[], &[]);
-    let (_channel, terminal_socket) =
-        terminal_protocol::register_terminal(&agents.agent_socket()).unwrap();
-    let through_terminal = terminal_protocol::register_terminal(&terminal_socket);
+    let terminal_protocol::RegisteredTerminal {
+        channel: _channel,
+        socket: terminal_socket,
+        ..
+    } = terminal_protocol::register_terminal(
+        &agents.agent_socket(),
+        &terminal_protocol::Registration::NewSocket,
+        Some(terminal_protocol::REGISTRATION_TIMEOUT),
+    )
+    .unwrap();
+    let through_terminal = terminal_protocol::register_terminal(
+        &terminal_socket,
+        &terminal_protocol::Registration::NewSocket,
+        Some(terminal_protocol::REGISTRATION_TIMEOUT),
+    );
     assert!(through_terminal.is_err(), "{}", agents.log());
 }
 
@@ -860,4 +920,102 @@ fn removing_every_key_is_asked_once_and_refusing_keeps_them() {
     });
     assert!(wrapped.contents().contains("second 0"));
     finish(wrapped);
+}
+
+/// An agent that stops and starts again (a restart, an upgrade) serves an
+/// open terminal at the socket its program already has, and the terminal
+/// asks about its programs again.
+#[test]
+fn a_terminal_keeps_its_socket_when_the_agent_starts_again() {
+    use std::os::unix::fs::FileTypeExt;
+    let mut agents = Agents::start(&[], &[]);
+    agents.add_key_to_backend();
+    std::fs::write(agents.path("after.txt"), "made-up data\n").unwrap();
+    let wrapped = agents.wrap(
+        "echo \"socket=$SSH_AUTH_SOCK|\"; read line; sh sign.sh after.txt; echo finished; read line",
+    );
+    wrapped.wait_for_screen("the program to start", |s| s.contents().contains('|'));
+    let contents = wrapped.contents().replace('\n', "");
+    let socket = contents
+        .split_once("socket=")
+        .and_then(|(_, rest)| rest.split_once('|'))
+        .map_or_else(
+            || panic!("{contents}"),
+            |(socket, _)| std::path::PathBuf::from(socket),
+        );
+
+    // Stopped as a service manager stops it: it removes its sockets.
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(agents.sshure.id().try_into().unwrap()).unwrap(),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
+    assert!(wait_with_deadline(&mut agents.sshure, "the agent").success());
+    assert!(
+        std::fs::symlink_metadata(&socket).is_err(),
+        "{}",
+        agents.log()
+    );
+
+    let backend = agents.backend_socket();
+    agents.sshure = start_sshure(
+        agents.dir.path(),
+        &["--backend-socket".as_ref(), backend.as_os_str()],
+        &[],
+    );
+    assert!(read_line(&mut agents.sshure).starts_with("SSH_AUTH_SOCK="));
+    let is_socket =
+        || std::fs::symlink_metadata(&socket).is_ok_and(|meta| meta.file_type().is_socket());
+    wait_for(
+        "the terminal's socket to be served again",
+        is_socket,
+        || agents.log(),
+    );
+    wrapped.type_keys(b"\r");
+    wrapped.wait_for_screen("the prompt through the new agent", Screen::prompt_is_up);
+    wrapped.type_keys(b"y");
+    wait_for(
+        "the signature",
+        || agents.path("after.txt.sig").exists(),
+        || wrapped.contents(),
+    );
+    assert!(agents.signed("after.txt"));
+    finish(wrapped);
+}
+
+/// A wrapper may have back only a terminal's socket in the agent's own
+/// directory that no one listens on.
+#[test]
+fn a_terminal_gets_back_only_a_free_terminal_socket_of_the_agents_directory() {
+    use terminal_protocol::Registration;
+    let agents = Agents::start(&[], &[]);
+    // Each registration keeps its socket while it is held.
+    let in_use = terminal_protocol::register_terminal(
+        &agents.agent_socket(),
+        &Registration::NewSocket,
+        Some(terminal_protocol::REGISTRATION_TIMEOUT),
+    )
+    .unwrap();
+    let socket_dir = SocketDir::in_runtime_dir(&agents.runtime_dir());
+    let free = socket_dir.terminal(4242, 7);
+    let again = terminal_protocol::register_terminal(
+        &agents.agent_socket(),
+        &Registration::SameSocket(free.clone()),
+        Some(terminal_protocol::REGISTRATION_TIMEOUT),
+    )
+    .unwrap();
+    assert_eq!(again.socket, free);
+    let elsewhere = agents.path("terminal-4242-8.sock");
+    for asked in [in_use.socket, agents.agent_socket(), elsewhere.clone()] {
+        let refused = terminal_protocol::register_terminal(
+            &agents.agent_socket(),
+            &Registration::SameSocket(asked.clone()),
+            Some(terminal_protocol::REGISTRATION_TIMEOUT),
+        );
+        assert!(refused.is_err(), "{asked:?}");
+    }
+    assert!(!elsewhere.exists());
+    let log = agents.log();
+    assert!(log.contains("in use by another process"), "{log}");
+    assert!(log.contains("which is not a terminal's socket"), "{log}");
 }

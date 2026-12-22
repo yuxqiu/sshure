@@ -2,20 +2,14 @@
 //! socket, registered with the agent, or, without prompts, where
 //! `SessionSocket` says.
 
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
-
 use crate::session_socket::{SessionEnv, SessionSocket};
 use crate::socket_dir::SocketDir;
-use crate::terminal_protocol;
+use crate::terminal_protocol::{self, REGISTRATION_TIMEOUT, RegisteredTerminal};
 
 /// Where the wrapped program's requests go.
 pub(super) enum ProgramAgent {
-    /// The terminal's own socket, registered over `channel`: prompts here.
-    Terminal {
-        channel: UnixStream,
-        socket: PathBuf,
-    },
+    /// The terminal's own socket: prompts here.
+    Terminal(RegisteredTerminal),
     SessionSocket(SessionSocket),
 }
 
@@ -31,7 +25,11 @@ pub(super) enum ProgramAgent {
 /// done without a word.
 pub(super) fn agent_for_program(socket_dir: &SocketDir) -> ProgramAgent {
     let (agent, notice) = program_agent(SessionEnv::here().session_socket(socket_dir), || {
-        terminal_protocol::register_terminal(&socket_dir.agent())
+        terminal_protocol::register_terminal(
+            &socket_dir.agent(),
+            &terminal_protocol::Registration::NewSocket,
+            Some(REGISTRATION_TIMEOUT),
+        )
     });
     if let Some(notice) = notice {
         eprintln!("{notice}");
@@ -45,13 +43,13 @@ pub(super) fn agent_for_program(socket_dir: &SocketDir) -> ProgramAgent {
 /// agent; it is called only when no agent is forwarded.
 fn program_agent(
     session_socket: SessionSocket,
-    register: impl FnOnce() -> anyhow::Result<(UnixStream, PathBuf)>,
+    register: impl FnOnce() -> anyhow::Result<RegisteredTerminal>,
 ) -> (ProgramAgent, Option<String>) {
     if matches!(session_socket, SessionSocket::Forwarded(_)) {
         return (ProgramAgent::SessionSocket(session_socket), None);
     }
     match register() {
-        Ok((channel, socket)) => (ProgramAgent::Terminal { channel, socket }, None),
+        Ok(terminal) => (ProgramAgent::Terminal(terminal), None),
         Err(e) => {
             let notice = super::without_prompts(&e, "no prompts in this terminal", &session_socket);
             (ProgramAgent::SessionSocket(session_socket), Some(notice))
@@ -61,6 +59,9 @@ fn program_agent(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+
     use super::*;
 
     fn agent_socket() -> SessionSocket {
@@ -82,12 +83,17 @@ mod tests {
     fn a_registered_terminal_gets_its_own_socket_without_a_notice() {
         let terminal_socket = PathBuf::from("/run/user/1000/sshure/terminal-1-0.sock");
         let (channel, _agent_end) = UnixStream::pair().unwrap();
-        let (agent, notice) =
-            program_agent(agent_socket(), || Ok((channel, terminal_socket.clone())));
-        let ProgramAgent::Terminal { socket, .. } = agent else {
+        let (agent, notice) = program_agent(agent_socket(), || {
+            Ok(RegisteredTerminal {
+                agent: agent_socket().socket().to_owned(),
+                channel,
+                socket: terminal_socket.clone(),
+            })
+        });
+        let ProgramAgent::Terminal(terminal) = agent else {
             panic!("not registered");
         };
-        assert_eq!(socket, terminal_socket);
+        assert_eq!(terminal.socket, terminal_socket);
         assert_eq!(notice, None);
     }
 

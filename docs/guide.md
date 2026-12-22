@@ -16,7 +16,8 @@ sshure runs as a user service, with `ssh-agent` behind it holding the
 keys, and your sessions get it as their `SSH_AUTH_SOCK`.
 
 When sshure is updated, Home Manager restarts it, as it does its own
-`ssh-agent`. Add your keys again and reopen your terminals afterwards.
+`ssh-agent`. Add your keys again afterwards. Open terminals keep
+working: they ask again once the new sshure is running.
 
 ### Other SSH agents
 

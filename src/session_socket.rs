@@ -203,22 +203,12 @@ pub(crate) fn say_no_agent(no_agent: &NoAgent) {
     ));
 }
 
-/// `sshure session-socket`, for nushell, whose startup file cannot run
-/// code a command prints: prints the session's socket (`session_socket_here`)
-/// without a newline, or nothing, saying why, without one. It exits 0
-/// either way, so a shell's startup does not stop over it (nushell fails
-/// a subexpression whose command fails).
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use std::ffi::OsStr;
 
     use super::*;
     use crate::socket_dir::tests::no_socket_dir;
-
-    /// No agent, for a made-up reason.
-    pub(crate) fn no_agent() -> NoAgent {
-        NoAgent(no_socket_dir("made-up: no runtime directory"))
-    }
 
     /// A session whose `SSH_AUTH_SOCK`, if set and not empty, names a file
     /// that is there.

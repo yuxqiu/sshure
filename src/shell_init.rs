@@ -17,6 +17,9 @@ use crate::session_socket::{
     NoAgent, SessionSocket, say_no_agent, say_to_a_person, session_socket_here,
 };
 use crate::shell_syntax::{Syntax, quoted};
+use crate::wrapped_terminal::{
+    NO_WRAP_VARIABLE, draws_prompts, running_wrapper_here, terminal_device_at,
+};
 
 /// The shell whose startup file runs `sshure shell-init`, by what it
 /// reads: POSIX sh code (bash and zsh too), fish code, or, for nushell,
@@ -29,9 +32,6 @@ pub enum Shell {
     Fish,
     Nu,
 }
-use crate::wrapped_terminal::{
-    NO_WRAP_VARIABLE, draws_prompts, running_wrapper_here, terminal_device_at,
-};
 
 /// The shell whose startup file runs `sshure shell-init`, as `/proc` shows
 /// it.
@@ -64,8 +64,8 @@ pub(crate) enum StartupLine {
         sshure: PathBuf,
         shell: Vec<OsString>,
     },
-    /// Set `SSH_AUTH_SOCK`, or unset it when there is no agent.
-    SetSocket(Result<PathBuf, NoAgent>),
+    /// Set `SSH_AUTH_SOCK`, or unset it when there is no agent (`None`).
+    SetSocket(Option<PathBuf>),
 }
 
 /// What the session decides about wrapping its shells, before any shell
@@ -236,14 +236,14 @@ fn code(line: &StartupLine, syntax: Syntax) -> Vec<u8> {
                 code.extend(quoted(word, syntax));
             }
         }
-        StartupLine::SetSocket(Ok(socket)) => {
+        StartupLine::SetSocket(Some(socket)) => {
             code.extend_from_slice(match syntax {
                 Syntax::Sh => b"export SSH_AUTH_SOCK=",
                 Syntax::Fish => b"set -gx SSH_AUTH_SOCK ",
             });
             code.extend(quoted(socket.as_os_str(), syntax));
         }
-        StartupLine::SetSocket(Err(_)) => code.extend_from_slice(match syntax {
+        StartupLine::SetSocket(None) => code.extend_from_slice(match syntax {
             Syntax::Sh => b"unset SSH_AUTH_SOCK",
             Syntax::Fish => b"set -e SSH_AUTH_SOCK",
         }),
@@ -275,8 +275,8 @@ fn nu_record(line: &StartupLine) -> anyhow::Result<Vec<u8>> {
             ),
             None,
         ),
-        StartupLine::SetSocket(Ok(socket)) => (None, Some(utf8(socket.as_os_str())?)),
-        StartupLine::SetSocket(Err(_)) => (None, None),
+        StartupLine::SetSocket(Some(socket)) => (None, Some(utf8(socket.as_os_str())?)),
+        StartupLine::SetSocket(None) => (None, None),
     };
     let mut record = serde_json::to_vec(&serde_json::json!({
         "exec": exec,
@@ -290,23 +290,26 @@ fn nu_record(line: &StartupLine) -> anyhow::Result<Vec<u8>> {
 /// startup file of the shell with process `shell_pid`: with `shell_pid` given, the
 /// shell is started again inside `sshure wrap` when `wrap_command` says;
 /// otherwise `SSH_AUTH_SOCK` is set where the session's requests go
-/// (`session_socket_here`, read once for both). When the shell cannot be read
-/// or sshure cannot find itself, it says why and still sets
-/// `SSH_AUTH_SOCK`, so the shell does not keep one it inherited.
+/// (`session_socket_here`, read once for both). When the shell cannot be read,
+/// sshure cannot find itself or the line cannot be written for `shell`, it
+/// says why and still sets `SSH_AUTH_SOCK`, so the shell does not keep one
+/// it inherited.
 pub fn print(shell: Shell, shell_pid: Option<u32>) -> anyhow::Result<()> {
     let session_socket = session_socket_here();
-    let line = match wrap_line(shell_pid, &session_socket) {
-        Ok(Some(line)) => line,
-        Ok(None) => socket_line(session_socket),
+    let wrap = wrap_line(shell_pid, &session_socket)
+        .and_then(|line| line.map(|line| rendered(&line, shell)).transpose());
+    let text = match wrap {
+        Ok(Some(text)) => text,
+        Ok(None) => socket_text(&socket_line(session_socket), shell),
         Err(e) => {
             say_to_a_person(format_args!(
                 "{e:#}; setting SSH_AUTH_SOCK without wrapping the shell"
             ));
-            socket_line(session_socket)
+            socket_text(&socket_line(session_socket), shell)
         }
     };
     let mut stdout = std::io::stdout().lock();
-    stdout.write_all(&rendered(&line, shell)?)?;
+    stdout.write_all(&text)?;
     stdout.flush()?;
     Ok(())
 }
@@ -354,7 +357,21 @@ fn socket_line(session_socket: Result<SessionSocket, NoAgent>) -> StartupLine {
     if let Err(no_agent) = &session_socket {
         say_no_agent(no_agent);
     }
-    StartupLine::SetSocket(session_socket.map(|session_socket| session_socket.socket().to_owned()))
+    StartupLine::SetSocket(
+        session_socket
+            .ok()
+            .map(|session_socket| session_socket.socket().to_owned()),
+    )
+}
+
+/// `line`, a `SetSocket`, as `shell` reads it; when its socket cannot be
+/// written for `shell`, it says why and unsets `SSH_AUTH_SOCK` instead.
+fn socket_text(line: &StartupLine, shell: Shell) -> Vec<u8> {
+    rendered(line, shell).unwrap_or_else(|e| {
+        say_to_a_person(format_args!("{e:#}; unsetting SSH_AUTH_SOCK"));
+        rendered(&StartupLine::SetSocket(None), shell)
+            .expect("unsetting SSH_AUTH_SOCK is written for every shell")
+    })
 }
 
 /// Process `pid` as `/proc` shows it (proc_pid_cmdline(5), proc_pid_exe(5),
@@ -598,7 +615,7 @@ mod tests {
             shown(&wrap, Shell::Nu),
             r#"{"SSH_AUTH_SOCK":null,"exec":["/made up/sshure","wrap","--","/odd 'dir'\\/bash","-l"]}"#.to_owned() + "\n"
         );
-        let socket = StartupLine::SetSocket(Ok("/run/made-up/agent.sock".into()));
+        let socket = StartupLine::SetSocket(Some("/run/made-up/agent.sock".into()));
         assert_eq!(
             shown(&socket, Shell::Sh),
             "export SSH_AUTH_SOCK='/run/made-up/agent.sock'\n"
@@ -611,7 +628,7 @@ mod tests {
             shown(&socket, Shell::Nu),
             "{\"SSH_AUTH_SOCK\":\"/run/made-up/agent.sock\",\"exec\":null}\n"
         );
-        let no_agent = StartupLine::SetSocket(Err(crate::session_socket::tests::no_agent()));
+        let no_agent = StartupLine::SetSocket(None);
         assert_eq!(shown(&no_agent, Shell::Sh), "unset SSH_AUTH_SOCK\n");
         assert_eq!(shown(&no_agent, Shell::Fish), "set -e SSH_AUTH_SOCK\n");
         assert_eq!(
@@ -629,5 +646,16 @@ mod tests {
         };
         assert!(rendered(&wrap, Shell::Nu).is_err());
         assert!(rendered(&wrap, Shell::Sh).is_ok());
+    }
+
+    #[test]
+    fn a_socket_nushell_cannot_read_is_unset() {
+        use std::os::unix::ffi::OsStringExt;
+        let socket = OsString::from_vec(b"/run/made-up/a\xffgent.sock".to_vec());
+        let line = StartupLine::SetSocket(Some(socket.into()));
+        assert_eq!(
+            String::from_utf8(socket_text(&line, Shell::Nu)).unwrap(),
+            "{\"SSH_AUTH_SOCK\":null,\"exec\":null}\n"
+        );
     }
 }

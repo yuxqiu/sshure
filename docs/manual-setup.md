@@ -46,7 +46,7 @@
    that signalled both could be recorded as a failure. Adjust the paths,
    then `systemctl --user enable --now sshure`.
    Restarting the service ends `ssh-agent`, and with it the keys you
-   added and the prompts in open terminals.
+   added; open terminals ask again once the new agent is running.
 
    To keep a backend you run yourself, use
    `--backend-socket <its socket>` in place of `--backend`.
