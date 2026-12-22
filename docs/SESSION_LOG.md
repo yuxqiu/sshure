@@ -1502,3 +1502,32 @@
   - Not changed: setting the environment in two places is decided
     ("Where a program's requests go without prompts"); the entry now
     says why a shared helper was not made.
+- Owner: the reviews have converged; the loop stops after round 107
+  (rounds 102 to 107 found no bugs, only quality and docs issues).
+
+## 2026-12-22 01:46 UTC
+
+- Owner decisions on the open items:
+  - The prompt uses the terminal's theme colours: the fixed dark
+    background looked out of place, and its reason (an invisible prompt
+    beside a lure) is gone with the blank screen. What is asked stays in
+    the default text colour so a palette change cannot hide part of it;
+    palette colours mark only the frame, title and answer keys. A program
+    hiding the prompt on purpose is not listed as a limit (owner: not
+    sshure's concern).
+  - One `poll::Awaited<T>` replaces `Awaited`, `AskpassEnd` and
+    `Outcome`.
+  - The package's source is narrowed with `lib.fileset`.
+  - Not done, by choice: the NixOS VM test, the VTE right-to-left check
+    (no VTE terminal in use), noticing a program's exit during a prompt.
+
+## 2026-12-22 01:54 UTC
+
+- README rewritten as a front page at the owner's request (it read as
+  reference docs): what and why, the prompt, four features, install,
+  usage, what it does not protect against, links. The options, other
+  agents, which terminals show prompts, where other requests are asked
+  and the known limitations moved to a new `docs/guide.md`. The
+  `ssh-add -c` sentence is gone; removals and locking are listed with
+  signing. References in DECISIONS, HANDOFF, DEVELOPMENT, the manual
+  setup and the module point to the guide.

@@ -839,9 +839,10 @@ Decided: 2026-12-20; last changed: 2026-12-21.
 - `askpass::ask` waits with `poll::await_answer` on the window's output,
   a pidfd for the askpass (`pidfd_open`, readable when the process exits
   and valid for its zombie: pidfd_open(2), man-pages 6.20) and the
-  caller's hangup; a caller that hangs up first gets `Outcome::CallerGone`
-  and the askpass is killed and reaped. It returns `Result<Outcome,
-  String>`, an error being the refusal's reason.
+  caller's hangup; a caller that hangs up first gets `Awaited::CallerGone`
+  and the askpass is killed and reaped. It returns
+  `Result<Awaited<Verdict>, String>`, an error being the refusal's
+  reason.
 
 **Why**
 - A window left on the desktop after its caller was killed could still,
@@ -1096,17 +1097,19 @@ Decided: 2026-12-20; last changed: 2026-12-21.
 
 ## The prompt's look and layout
 
-Decided: 2026-12-20; last changed: 2026-12-21.
+Decided: 2026-12-20; last changed: 2026-12-22.
 
 **What**
 - A box with a rounded border (`─ │ ╭ ╮ ╰ ╯ └ …`) and the title in it,
   one blank cell of margin around it, the question, the subject (key:
   comment, type, fingerprint; or reader), "Asked by" with the chain as a
   tree, and `[y] Allow` / `[n] Refuse`.
-- Every span sets a 24-bit text colour and a 24-bit background (SGR
-  `38;2` and `48;2`, xterm "Control Sequences"): light text and cyan,
-  green and red accents on a dark grey (`prompt::Style::pen`,
-  `BACKGROUND`). Labels and muted text use a grey, not SGR 2.
+- The terminal's own colours (its theme; owner's choice): every span
+  starts from a reset (SGR 0), so every cell has the default background.
+  The question, the key, the chain and a host are in the default text
+  colour (bold for the question and a host); labels and muted text are
+  faint (SGR 2); only the frame and title (cyan) and the answer keys
+  (`[y]` green, `[n]` red) use palette colours (`prompt::Style::sgr`).
 - Long fields wrap instead of being cut (command lines after a space
   where possible; the question, the fingerprint and the reader without
   the spaces at each break). Spaces at a break stay at the end of the
@@ -1144,11 +1147,20 @@ Decided: 2026-12-20; last changed: 2026-12-21.
   fingerprint matter most, so text wraps, and a cut keeps the end:
   padding such as `ssh -o SetEnv=X=<padding> host` must not hide the
   host (owner's choice).
-- 24-bit colours (owner's choice): a program, or a host reached with
-  `ssh -A`, can redefine the palette and the default colours (OSC 4, 10,
-  11), and basic colours come from them, so the prompt could be drawn in
-  the colour behind it and a `y` typed for a lure printed in explicit
-  colours would answer it. SGR 2's colour is each terminal's own.
+- Command lines are shown in full whenever the screen has room, however
+  long (a Claude Code `bash -c` setup script takes about ten rows at 100
+  columns); they are cut only when it does not (owner's choice: no cap).
+- Theme colours (owner's choice): a prompt in fixed colours on its own
+  background looked out of place. The reason for fixed colours was a
+  prompt drawn invisible beside a lure in explicit colours, whose `y`
+  would answer it; every prompt now stands on a blank screen ("Where a
+  prompt is drawn"), so no lure is left beside it. A program, or a host
+  reached with `ssh -A`, can still redefine the palette (OSC 4), so what
+  is asked is in the default text colour: a palette change cannot hide
+  the host alone. Making the default text colour the background's (OSC
+  10, 11) hides the whole prompt: the person sees a blank screen with no
+  question, and no lure to type `y` for (the program's output is held
+  while the prompt is up).
 - A layout bug must cost a refusal or a wait, not the user's shell (an
   arithmetic underflow there panicked and ended it).
 - A program, or a host with a forwarded agent, can set rows to double
@@ -1158,9 +1170,9 @@ Decided: 2026-12-20; last changed: 2026-12-21.
   tell (the window happened to be small).
 
 **Evidence**
-- `every_text_colour_stands_out_from_the_background` (WCAG 2.2 contrast
-  ratio at least 4.5:1, its level for normal text);
-  `every_cell_is_drawn_in_its_own_colours`;
+- `every_run_starts_from_a_reset`;
+  `only_the_frame_title_and_keys_are_drawn_in_palette_colours` (fails
+  when the request's text is given a palette colour);
   `every_size_either_fits_inside_the_screen_or_is_refused` and the other
   sweep share `assert_fits_or_is_refused`, which also checks each drawn
   row's width, and require every test request to lay out on a 40x120
@@ -1174,8 +1186,9 @@ Decided: 2026-12-20; last changed: 2026-12-21.
   that the answer keys are wider than the label column.
 
 **Rejected**
-- Earlier: basic SGR colours that follow the terminal's theme; replaced
-  because they can be made invisible (above). Resetting the palette
+- 24-bit colours on a fixed dark background: did not follow the theme
+  and looked out of place (owner); the risk they answered is gone with
+  the blank screen (above). Resetting the palette
   (OSC 104, 110, 111) while drawing was rejected: the program's colours
   would have to be written back after, and the formatter writes back the
   whole palette, not what the program changed.
@@ -1192,10 +1205,8 @@ Decided: 2026-12-20; last changed: 2026-12-21.
   such damage is rare, and Ctrl-L redraws (owner's choice).
 
 **Open**
-- The cost of 24-bit colours: the prompt no longer follows the
-  terminal's theme. A terminal without 24-bit colour maps them to its
-  nearest palette colours, which a program can redefine (`[unverified]`
-  which terminals do).
+- A program that redefines the palette can hide the frame, the title or
+  the colour of `[y]` and `[n]`; the words beside them stay.
 - The frame glyphs are East Asian Width "Ambiguous": unicode-width 0.2.3
   gives each width 1, and 2 with `width_cjk` (checked). A terminal set to
   draw them wide (VTE "Ambiguous-width: Wide", `xterm -cjk_width`) wraps
@@ -1206,7 +1217,8 @@ Decided: 2026-12-20; last changed: 2026-12-21.
   a full-screen program stays as it is (rare; Ctrl-L redraws).
 - Whether VTE applies its right-to-left controls (`CSI Ps SP k`, DEC
   modes 2500 and 2501) to the prompt's rows is unchecked; if so, the
-  drawing state should reset them (a check in a real terminal, HANDOFF).
+  drawing state should reset them. Left unchecked: the owner does not use
+  a VTE terminal.
 
 ## Where a prompt is drawn: a free alternate screen, or a blank screen
 
@@ -1756,7 +1768,7 @@ Decided: 2026-12-20; last changed: 2026-12-21.
 - A terminal that does not jump to the bottom on output answers the
   prompt's `CSI c` though the person has scrolled back and the prompt is
   out of view; no sequence moves the terminal's view. Accepted as a limit
-  (owner's choice; README).
+  (owner's choice; `docs/guide.md`).
 
 ## The start query and the replies the terminal owes
 
@@ -2346,7 +2358,7 @@ Decided: 2026-12-21; last changed: 2026-12-21.
   caller gone as an empty command line. A tmux pane is a terminal of its own, so its
   shell is wrapped too. A program in a pane not on screen waits for its
   answer until the pane is shown (keys reach only the shown pane); the
-  README names this cost (owner's choice). A person opts out with
+  guide names this cost (owner's choice). A person opts out with
   `SSHURE_NO_WRAP` (`wrapped_terminal::NO_WRAP_VARIABLE`, set and not
   empty): `shell-init` then only sets `SSH_AUTH_SOCK`; for a tmux server,
   `set-environment -g`, which new panes inherit (tested with tmux 3.8).
@@ -2534,7 +2546,7 @@ Decided: 2026-12-21; last changed: 2026-12-21.
   `ssh-agent`, its keys and every wrapped terminal's socket (owner's
   choice, as Home Manager's own `services.ssh-agent` sets no
   `X-SwitchMethod`, home-manager `modules/services/ssh-agent.nix`); the
-  README says to add keys again and reopen terminals.
+  guide says to add keys again and reopen terminals.
 - Login shells (owner's choice, option C of three): with `shellHook`,
   the line that starts the shell again inside the wrapper is the first
   sshure line each shell runs, before its own startup: zsh `.zshenv`
@@ -2649,14 +2661,14 @@ Decided: 2026-12-21; last changed: 2026-12-21.
 
 **Open**
 - The module cannot see the system's agents
-  (`programs.ssh.startAgent`, `services.gnome.gcr-ssh-agent`); the README
+  (`programs.ssh.startAgent`, `services.gnome.gcr-ssh-agent`); the guide
   tells NixOS users to turn them off. `askpass` has no default.
 - Not done: a NixOS VM test that starts the service (needs KVM, and
-  `nix flake check` would fail without it).
+  `nix flake check` would fail without it; owner: not needed).
 
 ## Build, packaging, CI and release
 
-Decided: 2026-12-20; last changed: 2026-12-21.
+Decided: 2026-12-20; last changed: 2026-12-22.
 
 **What**
 - Dev shell (`flake.nix`): rustup, Zig, the `cc` linker, pkg-config and
@@ -2677,7 +2689,10 @@ Decided: 2026-12-20; last changed: 2026-12-21.
   `aws-lc` is a build input because nixpkgs builds `aws-lc-sys` (pulled in
   by the `vendored` feature's HTTPS client, unused here) against the
   system library. `installPhase` installs `target/<target>/release/sshure`
-  alone. Building runs the test suite in the sandbox.
+  alone. Building runs the test suite in the sandbox. Its source is only
+  what the build and tests read (`lib.fileset`: `Cargo.toml`,
+  `Cargo.lock`, `src`, `tests`, `nix/startup-lines.json`), so an edit
+  to the docs or the Nix files rebuilds nothing (owner's choice).
 - `nix flake check` runs every check in `nix/checks.nix`, each described
   there once; the other docs point there.
 - CI (`.github/workflows/ci.yml`) runs `nix flake check
@@ -2749,18 +2764,19 @@ Decided: 2026-12-20; last changed: 2026-12-21.
   build compiles libghostty-vt with Zig (about 1.5 to 3.5 min).
 - The release workflow runs only on a published release; it has not run
   yet.
-- Narrowing the flake's source with `lib.fileset` was not taken: an edit
-  under `docs/` rebuilds the package.
 
 ## Docs for users and developers
 
-Decided: 2026-12-21; last changed: 2026-12-21.
+Decided: 2026-12-21; last changed: 2026-12-22.
 
 **What**
-- `README.md` is for users (owner's request): what sshure does, the
-  install steps with the Home Manager module, the options, how to get the
-  prompt, use, and the limits a user meets, in short paragraphs and
-  lists. The flake URL is `github:yuxqiu/sshure` (owner's answer).
+- `README.md` is the front page (owner's request, after the layout of
+  mature open-source projects): what sshure does and why, the prompt, a
+  few features, install, basic use, what it does not protect against,
+  and links. The flake URL is `github:yuxqiu/sshure` (owner's answer).
+- `docs/guide.md`: the Home Manager options, other SSH agents, which
+  terminals show prompts (`shellHook`, opting out, wrapping by hand),
+  where other requests are asked, and the limits a user meets.
 - `docs/manual-setup.md`: setup without Nix, the shell lines by hand.
   `docs/DEVELOPMENT.md`: building, testing, layout, and "Smaller limits"
   (shell integration marks, tmux answering `CSI c`, `ssh-add -c`).
@@ -2770,7 +2786,9 @@ Decided: 2026-12-21; last changed: 2026-12-21.
   lists them, rather than copying lists that then drift.
 
 **Why**
-- The README had too much detail for users.
+- The README had too much detail for users: setup details, where
+  desktop apps and forwarded agents are asked, and the options read as
+  reference docs, not a front page (owner).
 
 ## How the tests are built
 
@@ -2847,13 +2865,17 @@ Decided: 2026-12-20; last changed: 2026-12-21.
 
 ## Code structure
 
-Decided: 2026-12-20; last changed: 2026-12-21.
+Decided: 2026-12-20; last changed: 2026-12-22.
 
 **What**
 - Decisions are plain functions without I/O, tested directly; the I/O
   layers stay thin (AGENTS.md). Hold only state that cannot be derived; a
   choice is one enum. Owner's ask: fewer states, general readable APIs
   rather than one per case.
+- "An answer, or the caller hung up first" is one type,
+  `poll::Awaited<T>`: what `await_answer` saw (`()`), the askpass's
+  output (`Vec<u8>`), and how asking a person ended (`Verdict`); owner's
+  choice.
 - Wrapper: `Session<C>` is generic over the reply handle; each open
   request keeps its client (`OpenRequest::client`), and
   `Effect::Reply(C, Verdict)` carries it; the id (`RequestId`) stays for
@@ -2936,10 +2958,6 @@ Decided: 2026-12-20; last changed: 2026-12-21.
   Option<UnixStream>` (review round 87): the `Option` is the
   registration itself, and the one match on it both starts the thread
   that receives requests and chooses `Prompts`, so the two cannot part.
-
-**Open**
-- `poll::Awaited`, `askpass::AskpassEnd` and `agent::Outcome` all say "an
-  answer, or the caller hung up"; not merged.
 
 ## Review rounds
 

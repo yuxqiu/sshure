@@ -57,7 +57,8 @@ ignored checks run by hand over real programs (`docs/RUNBOOK.md`).
 
 ## Smaller limits
 
-The README lists the limits users meet. These are smaller:
+The [guide](guide.md#known-limitations) lists the limits users meet.
+These are smaller:
 
 - After a prompt drawn on the program's own screen (over a full-screen
   program, or in a terminal without a free alternate screen), shell

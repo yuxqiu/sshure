@@ -12,10 +12,13 @@ mod text;
 use crate::shown_text::Kept;
 use text::{columns, fit, wrap};
 
-/// How a piece of the prompt looks. Every piece is drawn in 24-bit colours
-/// (SGR 38;2 and 48;2, xterm "Control Sequences"), text and background, so
-/// a program that changes the terminal's palette or default colours (OSC
-/// 4, 10, 11) cannot draw the prompt in the colour behind it.
+/// How a piece of the prompt looks, in the terminal's own colours (its
+/// theme). What says what is asked (the question, the key, "Asked by", a
+/// host) is in the default text colour, so a program that changes the
+/// palette (OSC 4) cannot hide part of it: only making the default text
+/// colour the background's (OSC 10, 11) hides any of it, and that hides
+/// all of it. Palette colours only mark the frame, the title and the
+/// answer keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Style {
     Plain,
@@ -29,40 +32,21 @@ pub enum Style {
     RefuseKey,
 }
 
-/// A colour as red, green and blue, 0 to 255 each.
-type Rgb = [u8; 3];
-
-/// Behind every cell of the prompt: a dark grey that each text colour
-/// stands out from by at least the WCAG 2.2 contrast ratio for normal text
-/// (4.5:1; the tests check it).
-const BACKGROUND: Rgb = [0x1e, 0x1e, 0x24];
-const TEXT: Rgb = [0xe8, 0xe8, 0xe8];
-const MUTED: Rgb = [0xa8, 0xa8, 0xb4];
-const CYAN: Rgb = [0x5f, 0xd7, 0xff];
-const GREEN: Rgb = [0x5f, 0xd7, 0x5f];
-const RED: Rgb = [0xff, 0x6b, 0x6b];
-
 impl Style {
-    /// The text colour, and whether the text is bold.
-    fn pen(self) -> (Rgb, bool) {
+    /// SGR parameters (ECMA-48 8.3.117: 1 bold, 2 faint, 31, 32 and 36
+    /// red, green and cyan from the palette). Each starts from a reset (0),
+    /// so no style, and none of the program's, leaks into the next, and
+    /// every cell has the default background.
+    fn sgr(self) -> &'static str {
         match self {
-            Style::Plain => (TEXT, false),
-            Style::Border => (CYAN, false),
-            Style::Title => (CYAN, true),
-            Style::Question | Style::Emphasis => (TEXT, true),
-            Style::Label | Style::Muted => (MUTED, false),
-            Style::AllowKey => (GREEN, true),
-            Style::RefuseKey => (RED, true),
+            Style::Plain => "0",
+            Style::Question | Style::Emphasis => "0;1",
+            Style::Label | Style::Muted => "0;2",
+            Style::Border => "0;36",
+            Style::Title => "0;1;36",
+            Style::AllowKey => "0;1;32",
+            Style::RefuseKey => "0;1;31",
         }
-    }
-
-    /// SGR parameters; each starts from a reset so no style leaks into the
-    /// next.
-    fn sgr(self) -> String {
-        let ([r, g, b], bold) = self.pen();
-        let [br, bg, bb] = BACKGROUND;
-        let bold = if bold { ";1" } else { "" };
-        format!("0{bold};38;2;{r};{g};{b};48;2;{br};{bg};{bb}")
     }
 }
 
@@ -940,55 +924,54 @@ mod tests {
         let drawn = drawn(&layout(&git_push(), 24, 80).unwrap());
         assert!(drawn.contains(&format!("\x1b[{}m[y]", Style::AllowKey.sgr())));
         assert!(drawn.contains(&format!("\x1b[{}m[n]", Style::RefuseKey.sgr())));
-        assert_ne!(Style::AllowKey.pen(), Style::RefuseKey.pen());
+        assert_ne!(Style::AllowKey.sgr(), Style::RefuseKey.sgr());
         assert!(drawn.ends_with(PROMPT_DRAWN_QUERY), "{drawn:?}");
     }
 
-    /// The WCAG 2.2 contrast ratio of two colours ("contrast ratio" and
-    /// "relative luminance" in its glossary).
-    fn contrast(a: Rgb, b: Rgb) -> f64 {
-        let luminance = |rgb: Rgb| {
-            let linear = |c: u8| {
-                let c = f64::from(c) / 255.0;
-                if c <= 0.04045 {
-                    c / 12.92
-                } else {
-                    ((c + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2])
-        };
-        let (l1, l2) = (luminance(a), luminance(b));
-        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    /// Each run of text in the drawn rows, with the SGR parameters it is
+    /// drawn with.
+    fn styled_runs(drawn: &str) -> Vec<(&str, &str)> {
+        drawn
+            .split("\x1b#5")
+            .skip(1)
+            .flat_map(|row| row.split("\x1b[").filter(|s| !s.is_empty()))
+            .filter_map(|styled| styled.split_once('m'))
+            .filter(|(_, text)| !text.is_empty())
+            .collect()
     }
 
     #[test]
-    fn every_text_colour_stands_out_from_the_background() {
-        use Style::*;
-        for style in [
-            Plain, Border, Title, Question, Label, Emphasis, Muted, AllowKey, RefuseKey,
-        ] {
-            let ratio = contrast(style.pen().0, BACKGROUND);
-            assert!(ratio >= 4.5, "{style:?}: {ratio:.2}");
+    fn every_run_starts_from_a_reset() {
+        // Otherwise the program's colours (a background, reverse video)
+        // would carry into the prompt.
+        let drawn = drawn(&layout(&git_push(), 24, 80).unwrap());
+        for (sgr, text) in styled_runs(&drawn) {
+            assert!(sgr == "0" || sgr.starts_with("0;"), "{sgr:?} {text:?}");
         }
     }
 
     #[test]
-    fn every_cell_is_drawn_in_its_own_colours() {
-        // Hidden behind the program's colours otherwise: every text after a
-        // style change sets both colours, until the reset after each row.
-        let drawn = drawn(&layout(&git_push(), 24, 80).unwrap());
-        let rows = drawn.split("\x1b#5").skip(1);
-        for row in rows {
-            let row = row.split("\x1b[0m").next().unwrap();
-            for styled in row.split("\x1b[").filter(|s| !s.is_empty()) {
-                assert!(
-                    styled.starts_with('0')
-                        && styled.contains(";38;2;")
-                        && styled.contains(";48;2;"),
-                    "{styled:?}"
-                );
+    fn only_the_frame_title_and_keys_are_drawn_in_palette_colours() {
+        // What is asked is in the default text colour, which a palette
+        // change cannot set apart from the rest.
+        let request = request("demo@laptop", &["bash", "ssh -A build.example"]);
+        let drawn = drawn(&layout(&request, 24, 80).unwrap());
+        let decoration = |text: &str| {
+            text == TITLE
+                || text == format!("[{ALLOW_KEY}]")
+                || text == format!("[{REFUSE_KEY}]")
+                || text.chars().all(|c| "╭╮╰╯│─ ".contains(c))
+        };
+        let mut coloured = 0;
+        for (sgr, text) in styled_runs(&drawn) {
+            if sgr
+                .split(';')
+                .any(|p| p.starts_with('3') || p.starts_with('4'))
+            {
+                coloured += 1;
+                assert!(decoration(text), "{sgr:?} {text:?}");
             }
         }
+        assert!(coloured > 0, "{drawn:?}");
     }
 }

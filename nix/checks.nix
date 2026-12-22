@@ -98,7 +98,7 @@ in
 
   # rustfmt follows `mod` declarations from each crate root.
   fmt = pkgs.runCommand "sshure-fmt" { nativeBuildInputs = [ toolchain ]; } ''
-    cd ${../.}
+    cd ${sshure.src}
     rustfmt --check --edition 2024 src/lib.rs src/main.rs tests/*.rs
     touch $out
   '';

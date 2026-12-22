@@ -42,22 +42,32 @@ pub fn poll_retrying(fds: &mut [PollFd<'_>], wait: Wait) -> rustix::io::Result<u
     }
 }
 
-/// Which came first while waiting for an answer.
+/// What waiting for an answer came to: the answer (`T`), or the caller
+/// closing its connection first.
 #[derive(Debug, PartialEq)]
-pub enum Awaited {
-    /// The answer has something to read, or was closed.
-    Answer,
+pub enum Awaited<T> {
+    Answer(T),
     /// The caller closed its connection; this wins when both are ready.
     CallerGone,
 }
 
+impl<T> Awaited<T> {
+    /// The answer made into another, the caller's hanging up kept.
+    pub fn map<U>(self, answer: impl FnOnce(T) -> U) -> Awaited<U> {
+        match self {
+            Awaited::Answer(value) => Awaited::Answer(answer(value)),
+            Awaited::CallerGone => Awaited::CallerGone,
+        }
+    }
+}
+
 /// Waits, with no time limit, until `answer` is readable (data or its end;
 /// for a pidfd, the process has exited) or `caller` hangs up.
-pub fn await_answer(answer: impl AsFd, caller: &UnixStream) -> rustix::io::Result<Awaited> {
+pub fn await_answer(answer: impl AsFd, caller: &UnixStream) -> rustix::io::Result<Awaited<()>> {
     let mut fds = [PollFd::new(&answer, PollFlags::IN), hangup_watch(caller)];
     poll_retrying(&mut fds, Wait::Forever)?;
     Ok(if fds[1].revents().is_empty() {
-        Awaited::Answer
+        Awaited::Answer(())
     } else {
         Awaited::CallerGone
     })

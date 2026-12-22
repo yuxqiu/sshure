@@ -5,7 +5,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
 use super::listening::{ListeningSocket, Until, serve_clients};
-use super::{Agent, ClientSocket, Outcome};
+use super::{Agent, ClientSocket};
 use crate::agent_protocol;
 use crate::poll::{self, Awaited};
 use crate::terminal_protocol::{self, ShownRequest, Verdict};
@@ -85,7 +85,11 @@ impl RequestStream {
     /// its verdict or for `caller` to hang up. Returning drops the stream,
     /// which takes a prompt still up down. An error is the reason the
     /// request is refused unanswered.
-    pub fn ask(self, request: &ShownRequest, caller: &UnixStream) -> Result<Outcome, String> {
+    pub fn ask(
+        self,
+        request: &ShownRequest,
+        caller: &UnixStream,
+    ) -> Result<Awaited<Verdict>, String> {
         let mut stream = self.0;
         terminal_protocol::send_request(&mut stream, request)
             .map_err(|e| format!("sending the request to the wrapper: {e}"))?;
@@ -94,9 +98,9 @@ impl RequestStream {
             .map_err(|e| format!("waiting for the wrapper: {e}"))?
             == Awaited::CallerGone
         {
-            return Ok(Outcome::CallerGone);
+            return Ok(Awaited::CallerGone);
         }
-        Ok(Outcome::Answered(
+        Ok(Awaited::Answer(
             terminal_protocol::read_answer(&mut stream).unwrap_or_else(Verdict::Refuse),
         ))
     }

@@ -1,6 +1,6 @@
 # Handoff
 
-Last updated: 2026-12-22 01:28 UTC
+Last updated: 2026-12-22 01:54 UTC
 
 ## Current state
 
@@ -37,9 +37,10 @@ Last updated: 2026-12-22 01:28 UTC
     round 98 found a login-startup bug in the Home Manager module
     (fixed); rounds 99 and 100 found only quality and docs issues; round 101
     found low-severity issues (fixed); round 102 found two docs issues
-    (fixed); rounds 103 to 107 found quality and docs issues (fixed). Round
-    108 is next. Owner
-    decided: tmux panes stay wrapped (README names the hidden-pane wait;
+    (fixed); rounds 103 to 107 found quality and docs issues (fixed). The owner
+    stopped the loop after round 107: rounds 102 to 107 found no
+    bugs. Owner
+    decided: tmux panes stay wrapped (the guide names the hidden-pane wait;
     `SSHURE_NO_WRAP` opts out),
     `ssh -A` sessions are not wrapped, `argv[0]` stays dropped, and one
     rule picks the socket for shells and for programs `sshure wrap` runs
@@ -58,8 +59,9 @@ Last updated: 2026-12-22 01:28 UTC
     `sshure shell-init` and `sshure session-socket`").
   - A request that comes through a forwarded agent (`ssh -A`) names the
     host it came from by its key (owner's choice, its DECISIONS entry).
-  - The README was shortened for users at the owner's request ("Docs
-    for users and developers").
+  - The README is a short front page; the details users need are in
+    `docs/guide.md` (owner's request, "Docs for users and
+    developers").
   - A prompt over a program on the main screen (a shell) is drawn on
     the alternate screen, so text from before the wrapper stays where it
     is ("Where a prompt is drawn: a free alternate screen, or a blank
@@ -92,8 +94,8 @@ Last updated: 2026-12-22 01:28 UTC
 
 ## Next actions
 
-1. Review rounds go on (the round named under Current state), each in a fresh session, until
-   one finds nothing.
+1. Commit the work (owner's call; nothing is committed since the first
+   commit).
 2. Owner, deciding: the items under **Open** in each DECISIONS subject.
    The state and API survey's proposals are all built ("Code
    structure").
@@ -101,16 +103,10 @@ Last updated: 2026-12-22 01:28 UTC
    - re-run the two Claude Code checks on the current drawing
      (`docs/RUNBOOK.md`: `SSHURE_CHECK_COMMAND='claude'` and "Check
      signing from Claude Code"); they use the owner's Claude account;
-   - look at the prompt in a real terminal once (`docs/RUNBOOK.md`,
-     "Run the agent by hand"): colours, box characters, and how long a
-     Claude Code request is (its Bash tool's `bash -c` setup script
-     fills about 20 lines of "Asked by"; shorten long ancestor command
-     lines?). Also, in GNOME Terminal, whether `printf '\e[2 k'` before a
-     prompt shows its rows right to left (DECISIONS, "The prompt's look
-     and layout", Open);
+   - look at the prompt in theme colours in a real terminal;
    - step 4, outside this repo: turn on the Home Manager module
      (`services.sshure.enable`) and set each terminal's command to
-     `sshure wrap -- <shell>` (README).
+     `sshure wrap -- <shell>` (`docs/guide.md`).
 
 ## Plan
 
@@ -139,7 +135,7 @@ Each step ends in something checked by a test or a run, before the next.
 
 - A wrapper that holds program output during a prompt notices the program
   exiting only after the prompt is answered (the reader is waiting for its
-  acknowledgement, not reading). Requests still get an answer.
+  acknowledgement, not reading). Requests still get an answer Left as is (owner, 2026-12-22).
 - Nested wrappers (sshure inside sshure): the inner one registers its own
   terminal, so its program asks there. An outer
   prompt can take an inner prompt's late `CSI c` reply as its own, and

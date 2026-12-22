@@ -47,7 +47,19 @@ in
 rustPlatform.buildRustPackage {
   pname = "sshure";
   version = (lib.importTOML ../Cargo.toml).package.version;
-  src = ../.;
+  # Only what the build and the tests read (tests/shell_init.rs reads
+  # nix/startup-lines.json), so an edit to the docs or the Nix files
+  # rebuilds nothing.
+  src = lib.fileset.toSource {
+    root = ../.;
+    fileset = lib.fileset.unions [
+      ../Cargo.toml
+      ../Cargo.lock
+      ../src
+      ../tests
+      ../nix/startup-lines.json
+    ];
+  };
   cargoLock = {
     lockFile = ../Cargo.lock;
     outputHashes."libghostty-vt-0.2.1" = "sha256-ffy31O/vKSRGKiUQDlrtdd39SxDXjs51idF+XMtG5sA=";

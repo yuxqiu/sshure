@@ -100,7 +100,7 @@
    Then `systemctl --user enable --now sshure-environment`. Their
    requests are asked about in the askpass window.
 
-4. Start your terminals inside `sshure wrap`, as the README describes,
+4. Start your terminals inside `sshure wrap`, as [the guide](guide.md#which-terminals-show-prompts) describes,
    or have your shell do it: use these lines in place of step 3's, as
    the first lines of your startup files, since the shell starts again
    before the lines after them run:

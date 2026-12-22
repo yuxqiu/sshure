@@ -7,7 +7,6 @@ use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, ExitStatus, Stdio};
 
-use super::Outcome;
 use crate::poll::{self, Awaited};
 use crate::shown_text::{Kept, cut};
 use crate::terminal_protocol::{CHAIN_LABEL, ShownRequest, Verdict};
@@ -50,38 +49,32 @@ pub fn ask(
     no_terminal: &NoTerminal,
     request: &ShownRequest,
     caller: &UnixStream,
-) -> Result<Outcome, String> {
+) -> Result<Awaited<Verdict>, String> {
     let askpass = askpass.ok_or_else(|| format!("{no_terminal}, and SSH_ASKPASS is not set"))?;
     let shown_name = askpass.to_string_lossy();
     let mut child = command(askpass, &message(request))
         .spawn()
         .map_err(|e| format!("running {shown_name}: {e}"))?;
     let read = read_answer(&mut child, caller);
-    if !matches!(read, Ok(AskpassEnd::Answer(_))) {
+    if !matches!(read, Ok(Awaited::Answer(_))) {
         // Killing one that has exited already fails harmlessly; the wait
         // below reaps it either way.
         let _ = child.kill();
     }
     let status = child.wait();
     match read.map_err(|e| format!("reading the answer of {shown_name}: {e}"))? {
-        AskpassEnd::CallerGone => Ok(Outcome::CallerGone),
-        AskpassEnd::Answer(output) => {
+        Awaited::CallerGone => Ok(Awaited::CallerGone),
+        Awaited::Answer(output) => {
             let status = status.map_err(|e| format!("waiting for {shown_name}: {e}"))?;
-            Ok(Outcome::Answered(verdict(status, &output)))
+            Ok(Awaited::Answer(verdict(status, &output)))
         }
     }
 }
 
-/// What reading the askpass's output came to.
-enum AskpassEnd {
-    /// All it wrote, up to its closing its output.
-    Answer(Vec<u8>),
-    CallerGone,
-}
-
-/// Reads `child`'s output to its end and waits for it to exit, since its
-/// exit status is part of the answer, unless `caller` hangs up first.
-fn read_answer(child: &mut Child, caller: &UnixStream) -> std::io::Result<AskpassEnd> {
+/// Reads `child`'s output to its end (all it wrote, up to its closing its
+/// output) and waits for it to exit, since its exit status is part of the
+/// answer, unless `caller` hangs up first.
+fn read_answer(child: &mut Child, caller: &UnixStream) -> std::io::Result<Awaited<Vec<u8>>> {
     let stdout = child
         .stdout
         .as_mut()
@@ -91,7 +84,7 @@ fn read_answer(child: &mut Child, caller: &UnixStream) -> std::io::Result<Askpas
     let mut chunk = [0; 4096];
     loop {
         if poll::await_answer(&*stdout, caller)? == Awaited::CallerGone {
-            return Ok(AskpassEnd::CallerGone);
+            return Ok(Awaited::CallerGone);
         }
         // Readable or closed: either way a read does not block.
         match stdout.read(&mut chunk)? {
@@ -105,10 +98,7 @@ fn read_answer(child: &mut Child, caller: &UnixStream) -> std::io::Result<Askpas
     // waits for it (pidfd_open(2), man-pages 6.20).
     let pid = rustix::process::Pid::from_child(child);
     let exited = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())?;
-    Ok(match poll::await_answer(&exited, caller)? {
-        Awaited::Answer => AskpassEnd::Answer(output),
-        Awaited::CallerGone => AskpassEnd::CallerGone,
-    })
+    Ok(poll::await_answer(&exited, caller)?.map(|()| output))
 }
 
 /// The most bytes one argument of `execve` may have, its terminating null
@@ -328,7 +318,7 @@ mod tests {
                 &request,
                 &caller
             ),
-            Ok(Outcome::Answered(Verdict::Allow))
+            Ok(Awaited::Answer(Verdict::Allow))
         ));
     }
 
@@ -344,7 +334,7 @@ mod tests {
                 &request("demo@laptop", &["ssh"]),
                 &caller
             ),
-            Ok(Outcome::CallerGone)
+            Ok(Awaited::CallerGone)
         ));
     }
 

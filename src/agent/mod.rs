@@ -38,6 +38,7 @@ use anyhow::Context;
 use signal_hook::iterator::Signals;
 
 use crate::agent_protocol;
+use crate::poll::Awaited;
 use crate::shown_text::sanitize;
 use crate::socket_dir::SocketDir;
 use crate::terminal_protocol::{self, Action, ConfirmRequest, HostKey, KeyIdentity, Verdict};
@@ -45,13 +46,6 @@ use askpass::NoTerminal;
 pub use backend::Backend;
 use listening::{ListeningSocket, SocketFiles, SpareDescriptor, Until, serve_clients};
 use message::Handling;
-
-/// How asking a person ended.
-enum Outcome {
-    Answered(Verdict),
-    /// The caller closed its connection to the agent before the answer.
-    CallerGone,
-}
 
 /// The socket a client came to, which decides whether its wrapper may ask
 /// the person about its requests and whether it may register a terminal.
@@ -304,8 +298,8 @@ fn serve(agent: &Arc<Agent>, mut client: UnixStream, socket: &ClientSocket) -> a
                 };
                 let askpass = agent.askpass.as_deref();
                 let verdict = match confirm(&caller, askpass, &mut backend, asked)? {
-                    Outcome::Answered(verdict) => verdict,
-                    Outcome::CallerGone => return Ok(()),
+                    Awaited::Answer(verdict) => verdict,
+                    Awaited::CallerGone => return Ok(()),
                 };
                 match verdict {
                     Verdict::Allow => Ok(request.as_slice().into()),
@@ -362,15 +356,15 @@ fn confirm(
     askpass: Option<&OsStr>,
     backend: &mut UnixStream,
     asked: Action<Vec<u8>>,
-) -> anyhow::Result<Outcome> {
+) -> anyhow::Result<Awaited<Verdict>> {
     let (named, action) = described(asked, || request_identities(backend))?;
     let outcome = action
         .and_then(|action| ask(caller, askpass, action))
-        .unwrap_or_else(|reason| Outcome::Answered(Verdict::Refuse(reason)));
+        .unwrap_or_else(|reason| Awaited::Answer(Verdict::Refuse(reason)));
     // Every refusal names what it was for.
     Ok(match outcome {
-        Outcome::Answered(Verdict::Refuse(reason)) => {
-            Outcome::Answered(Verdict::Refuse(format!("{named}: {reason}")))
+        Awaited::Answer(Verdict::Refuse(reason)) => {
+            Awaited::Answer(Verdict::Refuse(format!("{named}: {reason}")))
         }
         outcome => outcome,
     })
@@ -437,7 +431,7 @@ fn ask(
     caller: &Caller,
     askpass: Option<&OsStr>,
     action: Action<KeyIdentity>,
-) -> Result<Outcome, String> {
+) -> Result<Awaited<Verdict>, String> {
     let ancestry =
         caller::ancestry(caller.pid).map_err(|e| format!("reading the caller's ancestry: {e}"))?;
     // The request as `wrapper` (the asking terminal's, if any) shows it,

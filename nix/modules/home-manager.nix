@@ -68,7 +68,7 @@ in
       started with a command or an rcfile, is left as it is. It goes into
       the startup files of the shells Home Manager manages
       (`programs.bash`, `programs.zsh`, `programs.fish`); a shell set up
-      outside Home Manager runs `sshure shell-init` itself (README)'';
+      outside Home Manager runs `sshure shell-init` itself (docs/manual-setup.md)'';
 
     askpass = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
