@@ -1159,13 +1159,24 @@ Decided: 2026-12-20; last changed: 2026-12-22.
   `ChainEntry::text_rows` is the one place an entry's rows are counted.
 - The rows are laid out once, in the widest text column the screen
   allows (`prompt::value_width` is the one rule for the value column),
-  and `Content::framed` frames them at the widest row. The label column
+  and `Content::framed` frames them at the widest row, or one column
+  wider so the columns left over stay even. The label column
   and the key row's gap are derived from their strings, the rows around
   the chain from the frame as drawn.
 - `prompt::layout` refuses a box taller than the screen or a row wider
   than the box (`ScreenTooSmall`), never drawing it; the minimum width
   also keeps `value_width` above zero. The box never uses the last column
   (`FRAME_COLS`), so drawing never wraps or scrolls.
+- The box is centred exactly: as many columns on its left as on its
+  right. The widest text column leaves the screen `SPARE_COLS` (2)
+  columns beside the box, the last one (never used) and one to make the
+  leftover even; a box narrower than that is framed one column wider
+  when the columns left over would be odd (`Content::framed`). The
+  smallest screen that holds a prompt is 35 columns.
+- The answer keys are centred inside the box the same way: the gap
+  between `[y] Allow` and `[n] Refuse` is `ANSWER_GAP` (6) columns, or
+  7 where that leaves an even number of columns around them
+  (`Row::AnswerKeys`).
 - Each row is drawn single width: DECSWL (`ESC # 5`) after each row's
   cursor move.
 - A request whose prompt does not fit waits for a larger window under
