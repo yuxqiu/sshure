@@ -1,9 +1,10 @@
 # Handoff
 
-Last updated: 2026-12-22 16:13 UTC
+Last updated: 2026-12-28 04:25 UTC
 
 ## Current state
 
+- **Module package from the consumer's `pkgs` (v0.1.6).** The Home Manager module's `package` default is `sshure pkgs` (flake.nix) on the `pkgs` it receives, with rust-overlay layered on for the toolchain only, so the consumer's overlays and pins reach sshure's dependencies; `packages.<system>` is unchanged.
 - Committed since 0.1.4 (4d0cbe7): `sshure session-socket` is removed;
   `sshure shell-init nu` prints a JSON record nushell's startup code
   acts on, so nushell is wrapped like bash, zsh and fish. DECISIONS,

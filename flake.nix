@@ -58,17 +58,22 @@
           ];
         };
 
-      sshure = pkgs: pkgs.callPackage ./nix/package.nix { toolchain = toolchain pkgs; };
-
-      # What the Home Manager module installs unless told otherwise.
-      defaultPackage = pkgs: self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      # sshure built from `pkgs`, so its dependencies come from that package
+      # set: this flake's own for `packages`, the user's for the Home Manager
+      # module, so their overlays and pinned packages reach it. Only the
+      # toolchain needs rust-overlay, which the user's set may lack.
+      sshure =
+        pkgs:
+        pkgs.callPackage ./nix/package.nix {
+          toolchain = toolchain (pkgs.extend rust-overlay.overlays.default);
+        };
     in
     {
       packages = forEachSystem (pkgs: {
         default = sshure pkgs;
       });
 
-      homeManagerModules.default = import ./nix/modules/home-manager.nix { inherit defaultPackage; };
+      homeManagerModules.default = import ./nix/modules/home-manager.nix { defaultPackage = sshure; };
 
       # `nix flake check` runs every check CI runs (nix/checks.nix).
       checks = forEachSystem (

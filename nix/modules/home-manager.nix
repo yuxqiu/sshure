@@ -38,7 +38,7 @@ in
     package = lib.mkOption {
       type = lib.types.package;
       default = defaultPackage pkgs;
-      defaultText = lib.literalMD "the sshure flake's package";
+      defaultText = lib.literalMD "sshure built from this configuration's `pkgs`";
       description = "The sshure package.";
     };
 
